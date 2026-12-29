@@ -72,7 +72,14 @@ SAMPLE_PUBMED_XML = """<?xml version="1.0" encoding="UTF-8"?>
 
 
 def test_arxiv_query_and_parser() -> None:
-    assert build_arxiv_query("photoacoustic imaging") == "all:photoacoustic AND all:imaging"
+    assert (
+        build_arxiv_query("photoacoustic imaging")
+        == '(ti:"photoacoustic imaging" OR abs:"photoacoustic imaging")'
+    )
+    assert (
+        build_arxiv_query("photoacoustic imaging", exact_phrase=False)
+        == "(ti:photoacoustic OR abs:photoacoustic) AND (ti:imaging OR abs:imaging)"
+    )
     assert build_arxiv_query('cat:cs.CV AND ti:"diffusion"') == 'cat:cs.CV AND ti:"diffusion"'
 
     papers = parse_arxiv_feed(SAMPLE_ARXIV_XML, topic_id="t1")
@@ -589,3 +596,70 @@ def test_updater_version_comparison_and_release_parsing() -> None:
     assert parse_release_payload(payload, current_version="1.2.0") is None
     assert parse_release_payload({**payload, "draft": True}, current_version="1.0.0") is None
     assert parse_release_payload({**payload, "prerelease": True}, current_version="1.0.0") is None
+
+
+def test_translator_never_caches_or_echoes_failed_chinese(monkeypatch) -> None:
+    import paper_pulse.translator as tr_mod
+
+    # 1. Built-in glossary resolves 磁粒子成像 immediately
+    terms, ok = tr_mod.try_expand_search_queries_offline("磁粒子成像")
+    assert ok is True
+    assert terms == ["magnetic particle imaging"]
+
+    # 2. Failed network translation must NOT poison _ZH_TO_EN_CACHE or echo Chinese
+    tr_mod.clear_query_translation_cache("超罕见离线失败测试词")
+    monkeypatch.setattr(tr_mod, "_google_translate_text", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("net err")))
+    monkeypatch.setattr(tr_mod, "_mymemory_translate_single", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("net err")))
+
+    en_str, strict_ok = tr_mod.translate_query_to_en_strict("超罕见离线失败测试词")
+    assert strict_ok is False
+    assert en_str == ""
+    assert "超罕见离线失败测试词" not in tr_mod._ZH_TO_EN_CACHE
+
+
+def test_relevance_filter_removes_mpi_false_positives() -> None:
+    from paper_pulse.fetchers.aggregator import filter_relevant_papers
+    from paper_pulse.fetchers.pubmed import build_pubmed_term
+
+    assert build_pubmed_term("magnetic particle imaging") == '"magnetic particle imaging"[tiab]'
+    assert (
+        build_pubmed_term("magnetic particle imaging", exact_phrase=False)
+        == "magnetic[tiab] AND particle[tiab] AND imaging[tiab]"
+    )
+
+    good1 = Paper(
+        paper_id="doi:10.1/good1",
+        title="Fast System Matrix Calibration for Magnetic Particle Imaging",
+        abstract="Magnetic particle imaging (MPI) enables tracer-based vascular visualization.",
+    )
+    good2 = Paper(
+        paper_id="doi:10.1/good2",
+        title="Superparamagnetic Iron Oxide Tracers in 3D Magnetic Particle Imaging",
+        abstract="We evaluate iron oxide nanoparticles for high-resolution MPI.",
+    )
+    bad_fluid = Paper(
+        paper_id="doi:10.1/bad1",
+        title="Electromagnetically generated shear instability in a narrow channel",
+        abstract="Particle image velocimetry measures electromagnetically driven fluid particles.",
+    )
+    bad_clay = Paper(
+        paper_id="doi:10.1/bad2",
+        title="Beyond chemical activation in low-kaolinite calcined clay: particle morphology",
+        abstract="SEM imaging reveals clay particle dispersion.",
+    )
+    bad_mri = Paper(
+        paper_id="doi:10.1/bad3",
+        title="A Hybrid AAOA-BCR Algorithm for Multilevel Thresholding of Brain MR Images",
+        abstract="Segmentation of brain magnetic resonance images.",
+    )
+    bad_statmech = Paper(
+        paper_id="doi:10.1/bad4",
+        title="Odd diffusion in two-dimensional random landscapes",
+        abstract="Statistical mechanics of diffusing tracer particles.",
+    )
+
+    filtered = filter_relevant_papers(
+        [bad_fluid, good1, bad_clay, bad_mri, good2, bad_statmech],
+        "magnetic particle imaging",
+    )
+    assert [p.paper_id for p in filtered] == ["doi:10.1/good1", "doi:10.1/good2"]

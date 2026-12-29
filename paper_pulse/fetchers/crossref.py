@@ -163,12 +163,15 @@ class CrossrefFetcher(BaseFetcher):
         if not q:
             return []
 
+        # Over-fetch candidates because Crossref query.title behaves as an OR query;
+        # aggregator.filter_relevant_papers will then retain only truly matching works.
+        fetch_rows = min(40, max(rows * 3, 24))
         params = {
             "query.title": q,
             "filter": f"from-pub-date:{start_date},until-pub-date:{today},type:journal-article",
             "sort": "score",
             "order": "desc",
-            "rows": rows,
+            "rows": fetch_rows,
         }
         with build_http_client(timeout=22.0) as client:
             resp = client.get(CROSSREF_WORKS_URL, params=params)
@@ -180,7 +183,7 @@ class CrossrefFetcher(BaseFetcher):
                     "filter": f"until-pub-date:{today},type:journal-article",
                     "sort": "score",
                     "order": "desc",
-                    "rows": rows,
+                    "rows": fetch_rows,
                 }
                 resp2 = client.get(CROSSREF_WORKS_URL, params=fallback)
                 resp2.raise_for_status()
@@ -198,6 +201,7 @@ class CrossrefFetcher(BaseFetcher):
         topic_id: str | None,
     ) -> list[Paper]:
         per_issn = max(3, min(rows, max(4, (rows + len(issns) - 1) // len(issns) + 2)))
+        fetch_rows = min(40, max(per_issn * 3, 18)) if query else per_issn
         collected: list[Paper] = []
 
         with build_http_client(timeout=22.0) as client:
@@ -207,7 +211,7 @@ class CrossrefFetcher(BaseFetcher):
                     "filter": f"from-pub-date:{start_date},until-pub-date:{today}",
                     "sort": "score" if query else "published",
                     "order": "desc",
-                    "rows": per_issn,
+                    "rows": fetch_rows,
                 }
                 if query:
                     params["query.bibliographic"] = query
@@ -222,7 +226,7 @@ class CrossrefFetcher(BaseFetcher):
                         "filter": f"until-pub-date:{today}",
                         "sort": "score" if query else "published",
                         "order": "desc",
-                        "rows": per_issn,
+                        "rows": fetch_rows,
                     }
                     if query:
                         fb_params["query.bibliographic"] = query

@@ -181,6 +181,24 @@ def parse_pubmed_xml(xml_text: str, topic_id: str | None = None) -> list[Paper]:
     return papers
 
 
+_PUBMED_EXPLICIT_RE = re.compile(r"\[[^\]]+\]|\b(AND|OR|NOT)\b")
+
+
+def build_pubmed_term(raw_query: str, *, exact_phrase: bool = True) -> str:
+    q = clean_whitespace(raw_query)
+    if not q or _PUBMED_EXPLICIT_RE.search(q):
+        return q
+    if '"' not in q and exact_phrase and 2 <= len(q.split()) <= 3:
+        return f'"{q}"[tiab]'
+    tokens = re.findall(r'"[^"]+"|\S+', q)
+    parts: list[str] = []
+    for tok in tokens:
+        cleaned = tok.strip(",;")
+        if cleaned:
+            parts.append(f"{cleaned}[tiab]")
+    return " AND ".join(parts) if parts else f"{q}[tiab]"
+
+
 class PubMedFetcher(BaseFetcher):
     source_name = SOURCE_PUBMED
 
@@ -197,32 +215,39 @@ class PubMedFetcher(BaseFetcher):
             return []
 
         retmax = max(1, min(50, int(max_results)))
-        with build_http_client(timeout=22.0) as client:
-            search_params = {
+        is_short_phrase = (
+            '"' not in q and not _PUBMED_EXPLICIT_RE.search(q) and 2 <= len(q.split()) <= 3
+        )
+        primary_term = build_pubmed_term(q, exact_phrase=True)
+
+        def _esearch(client, term: str, with_reldate: bool) -> list[str]:
+            params: dict[str, object] = {
                 "db": "pubmed",
-                "term": q,
+                "term": term,
                 "retmax": retmax,
                 "sort": "pub_date",
-                "reldate": max(1, int(lookback_days)),
-                "datetype": "pdat",
                 "retmode": "json",
             }
-            resp = client.get(PUBMED_ESEARCH_URL, params=search_params)
+            if with_reldate:
+                params["reldate"] = max(1, int(lookback_days))
+                params["datetype"] = "pdat"
+            resp = client.get(PUBMED_ESEARCH_URL, params=params)
             resp.raise_for_status()
-            id_list = (resp.json().get("esearchresult") or {}).get("idlist") or []
+            return (resp.json().get("esearchresult") or {}).get("idlist") or []
 
-            # Fallback without relative date filter if niche query yielded nothing
+        with build_http_client(timeout=22.0) as client:
+            id_list = _esearch(client, primary_term, with_reldate=True)
             if not id_list:
-                fallback_params = {
-                    "db": "pubmed",
-                    "term": q,
-                    "retmax": retmax,
-                    "sort": "pub_date",
-                    "retmode": "json",
-                }
-                resp2 = client.get(PUBMED_ESEARCH_URL, params=fallback_params)
-                resp2.raise_for_status()
-                id_list = (resp2.json().get("esearchresult") or {}).get("idlist") or []
+                id_list = _esearch(client, primary_term, with_reldate=False)
+            if len(id_list) < 2 and is_short_phrase:
+                fb_term = build_pubmed_term(q, exact_phrase=False)
+                fb_ids = _esearch(client, fb_term, with_reldate=True) or _esearch(
+                    client, fb_term, with_reldate=False
+                )
+                for pid in fb_ids:
+                    if pid not in id_list:
+                        id_list.append(pid)
+                id_list = id_list[:retmax]
 
             if not id_list:
                 return []

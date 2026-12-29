@@ -6,6 +6,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
@@ -92,25 +93,51 @@ def parse_release_payload(
     )
 
 
+def _has_system_proxy() -> bool:
+    if any(os.environ.get(k) for k in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy")):
+        return True
+    try:
+        return bool(urllib.request.getproxies())
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def check_latest_release(
     *,
     current_version: str = __version__,
     repo: str = GITHUB_REPO,
     timeout: float = 10.0,
 ) -> ReleaseInfo | None:
-    """Query GitHub Releases API for a newer stable release. Returns ReleaseInfo or None."""
+    """Query GitHub Releases API for a newer stable release (auto-falls back to direct if proxy fails)."""
     url = f"https://api.github.com/repos/{repo}/releases/latest"
     headers = {
         "Accept": "application/vnd.github+json",
         "User-Agent": f"PaperPulse/{current_version}",
     }
-    with httpx.Client(timeout=timeout, follow_redirects=True) as client:
-        resp = client.get(url, headers=headers)
-        if resp.status_code == 404:
-            return None
-        resp.raise_for_status()
-        payload = resp.json()
-    return parse_release_payload(payload, current_version=current_version)
+    modes = (True, False) if _has_system_proxy() else (True,)
+    last_exc: Exception | None = None
+
+    for idx, trust_env in enumerate(modes):
+        # Fail fast on broken local proxy so fallback to direct feels instant
+        connect_t = min(6.0, timeout) if (trust_env and len(modes) > 1) else timeout
+        http_timeout = httpx.Timeout(connect=connect_t, read=timeout, write=timeout, pool=connect_t)
+        try:
+            with httpx.Client(timeout=http_timeout, follow_redirects=True, trust_env=trust_env) as client:
+                resp = client.get(url, headers=headers)
+                if resp.status_code == 404:
+                    return None
+                resp.raise_for_status()
+                payload = resp.json()
+            return parse_release_payload(payload, current_version=current_version)
+        except (httpx.TimeoutException, httpx.TransportError, OSError) as exc:
+            last_exc = exc
+            if idx < len(modes) - 1:
+                continue
+            raise
+
+    if last_exc is not None:
+        raise last_exc
+    return None
 
 
 def download_installer(
@@ -120,9 +147,9 @@ def download_installer(
     progress_cb: Callable[[int, int], None] | None = None,
     cancel_flag: Callable[[], bool] | None = None,
     expected_sha256: str = "",
-    timeout: float = 90.0,
+    timeout: float = 60.0,
 ) -> Path:
-    """Download the installer executable to temp directory with resume retry and SHA-256 check."""
+    """Download installer with Range resume, retry, proxy->direct fallback, and SHA-256 verification."""
     safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", filename or "PaperPulse-Setup.exe")
     dl_dir = Path(tempfile.gettempdir()) / "PaperPulseUpdates"
     dl_dir.mkdir(parents=True, exist_ok=True)
@@ -130,21 +157,22 @@ def download_installer(
     part = dl_dir / f"{safe_name}.part"
     part.unlink(missing_ok=True)
 
-    http_timeout = httpx.Timeout(connect=25.0, read=timeout, write=30.0, pool=15.0)
+    attempts: list[bool] = [True, False, False] if _has_system_proxy() else [True, True, True]
     downloaded = 0
     total = 0
 
-    with httpx.Client(timeout=http_timeout, follow_redirects=True) as client:
-        for attempt in range(3):
-            headers = {"User-Agent": f"PaperPulse/{__version__}"}
-            mode = "wb"
-            if downloaded > 0:
-                headers["Range"] = f"bytes={downloaded}-"
-                mode = "ab"
-            try:
+    for idx, trust_env in enumerate(attempts):
+        connect_t = 10.0 if (trust_env and _has_system_proxy()) else 20.0
+        http_timeout = httpx.Timeout(connect=connect_t, read=timeout, write=30.0, pool=15.0)
+        headers = {"User-Agent": f"PaperPulse/{__version__}"}
+        mode = "wb"
+        if downloaded > 0:
+            headers["Range"] = f"bytes={downloaded}-"
+            mode = "ab"
+        try:
+            with httpx.Client(timeout=http_timeout, follow_redirects=True, trust_env=trust_env) as client:
                 with client.stream("GET", url, headers=headers) as resp:
                     if downloaded > 0 and resp.status_code == 200:
-                        # Server ignored Range; restart cleanly from 0
                         downloaded = 0
                         mode = "wb"
                     resp.raise_for_status()
@@ -163,11 +191,11 @@ def download_installer(
                             downloaded += len(chunk)
                             if progress_cb:
                                 progress_cb(downloaded, total)
-                break
-            except (httpx.TimeoutException, httpx.TransportError):
-                if attempt == 2:
-                    raise
-                continue
+            break
+        except (httpx.TimeoutException, httpx.TransportError, OSError):
+            if idx == len(attempts) - 1:
+                raise
+            continue
 
     if expected_sha256:
         hasher = hashlib.sha256()

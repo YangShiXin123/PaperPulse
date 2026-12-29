@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import os
 import re
+import urllib.request
 
 import httpx
 
@@ -28,6 +30,18 @@ _ACADEMIC_ZH_EN: dict[str, str] = {
     "全切片图像": "whole slide image",
     "光声成像": "photoacoustic imaging",
     "超声成像": "ultrasound imaging",
+    "超声造影": "contrast-enhanced ultrasound",
+    "磁粒子成像": "magnetic particle imaging",
+    "磁纳米粒子成像": "magnetic particle imaging",
+    "磁共振成像": "magnetic resonance imaging",
+    "计算机断层扫描": "computed tomography",
+    "光学相干断层扫描": "optical coherence tomography",
+    "荧光成像": "fluorescence imaging",
+    "正电子发射断层扫描": "positron emission tomography",
+    "免疫组化": "immunohistochemistry",
+    "免疫组织化学": "immunohistochemistry",
+    "免疫荧光": "immunofluorescence",
+    "虚拟染色": "virtual staining",
     "医学影像": "medical imaging",
     "医学图像分割": "medical image segmentation",
     "深度学习": "deep learning",
@@ -165,8 +179,58 @@ def try_expand_search_queries_offline(raw_query: str) -> tuple[list[str], bool]:
     return out, all_resolved
 
 
-def translate_queries_to_en(terms: list[str], *, timeout: float = 10.0) -> dict[str, str]:
-    """Translate Chinese academic query terms to English with glossary + in-memory caching."""
+def _has_system_proxy() -> bool:
+    if any(os.environ.get(k) for k in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy")):
+        return True
+    try:
+        return bool(urllib.request.getproxies())
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def clear_query_translation_cache(raw_query: str = "") -> None:
+    """Clear in-memory ZH->EN query cache (all or for terms in raw_query)."""
+    if not raw_query:
+        _ZH_TO_EN_CACHE.clear()
+        return
+    for term in split_query_terms(raw_query):
+        _ZH_TO_EN_CACHE.pop(term, None)
+        for tok in _split_and_tokens(term):
+            _ZH_TO_EN_CACHE.pop(tok, None)
+
+
+def _translate_single_zh_to_en(src: str, *, timeout: float = 8.0) -> str:
+    """Try Google GTX then MyMemory across system-proxy and direct channels. Returns '' on failure."""
+    modes = (True, False) if _has_system_proxy() else (True,)
+    http_timeout = httpx.Timeout(connect=min(5.0, timeout), read=timeout, write=timeout, pool=5.0)
+
+    # 1. Try Google GTX (fast when proxy works; skip direct if no proxy failed yet)
+    for trust_env in modes:
+        try:
+            with httpx.Client(timeout=http_timeout, follow_redirects=True, trust_env=trust_env) as client:
+                dst = clean_whitespace(
+                    _google_translate_text(client, src, sl="zh-CN", tl="en")
+                ).strip(" .。;,")
+                if dst and not has_chinese(dst):
+                    return dst
+        except Exception:  # noqa: BLE001
+            continue
+
+    # 2. Fallback to MyMemory (direct works reliably in mainland China without proxy)
+    for trust_env in reversed(modes):
+        try:
+            with httpx.Client(timeout=http_timeout, follow_redirects=True, trust_env=trust_env) as client:
+                dst = _mymemory_translate_single(client, src, langpair="zh-CN|en").strip(" .。;,")
+                if dst and not has_chinese(dst):
+                    return dst
+        except Exception:  # noqa: BLE001
+            continue
+
+    return ""
+
+
+def translate_queries_to_en(terms: list[str], *, timeout: float = 8.0) -> dict[str, str]:
+    """Translate Chinese academic query terms to English with glossary + safe caching."""
     result: dict[str, str] = {}
     need_tokens: list[str] = []
     term_tokens: dict[str, list[str]] = {}
@@ -182,46 +246,51 @@ def translate_queries_to_en(terms: list[str], *, timeout: float = 10.0) -> dict[
                 need_tokens.append(tok)
 
     if need_tokens:
-        with httpx.Client(timeout=timeout, follow_redirects=True) as client:
-            joined = "\n".join(need_tokens)
-            batch_ok = False
-            try:
-                raw_out = _google_translate_text(client, joined, sl="zh-CN", tl="en")
+        batch_ok = False
+        http_timeout = httpx.Timeout(connect=min(5.0, timeout), read=timeout, write=timeout, pool=5.0)
+        try:
+            with httpx.Client(timeout=http_timeout, follow_redirects=True, trust_env=True) as client:
+                raw_out = _google_translate_text(client, "\n".join(need_tokens), sl="zh-CN", tl="en")
                 lines = [
                     clean_whitespace(l).strip(" .。;,")
                     for l in raw_out.splitlines()
                     if clean_whitespace(l)
                 ]
-                if len(lines) == len(need_tokens):
+                if len(lines) == len(need_tokens) and all(dst and not has_chinese(dst) for dst in lines):
                     for src, dst in zip(need_tokens, lines):
-                        _ZH_TO_EN_CACHE[src] = dst or src
+                        _ZH_TO_EN_CACHE[src] = dst
                     batch_ok = True
-            except Exception:  # noqa: BLE001
-                batch_ok = False
+        except Exception:  # noqa: BLE001
+            batch_ok = False
 
-            if not batch_ok:
-                for src in need_tokens:
-                    dst = ""
-                    try:
-                        dst = clean_whitespace(
-                            _google_translate_text(client, src, sl="zh-CN", tl="en")
-                        ).strip(" .。;,")
-                    except Exception:  # noqa: BLE001
-                        dst = ""
-                    if not dst:
-                        try:
-                            dst = _mymemory_translate_single(
-                                client, src, langpair="zh-CN|en"
-                            ).strip(" .。;,")
-                        except Exception:  # noqa: BLE001
-                            dst = ""
-                    _ZH_TO_EN_CACHE[src] = dst or src
+        if not batch_ok:
+            for src in need_tokens:
+                dst = _translate_single_zh_to_en(src, timeout=timeout)
+                # CRITICAL: never poison cache with failed/untranslated Chinese text!
+                if dst and not has_chinese(dst):
+                    _ZH_TO_EN_CACHE[src] = dst
 
     for clean, toks in term_tokens.items():
         parts = [_lookup_token_offline(tok) or tok for tok in toks]
         result[clean] = clean_whitespace(" ".join(parts))
 
     return result
+
+
+def translate_query_to_en_strict(raw_query: str, *, timeout: float = 8.0) -> tuple[str, bool]:
+    """Translate raw_query into comma-separated English queries. Returns ('', False) if Chinese remains."""
+    terms = split_query_terms(raw_query)
+    if not terms:
+        return "", True
+    mapping = translate_queries_to_en(terms, timeout=timeout)
+    out: list[str] = []
+    for t in terms:
+        en = clean_whitespace(mapping.get(t, ""))
+        if not en or has_chinese(en):
+            return "", False
+        if en not in out:
+            out.append(en)
+    return ", ".join(out), True
 
 
 def expand_search_queries(raw_query: str) -> list[str]:
@@ -267,36 +336,46 @@ def translate_titles_to_zh(titles: list[str], *, timeout: float = 12.0) -> dict[
     if cur_batch:
         batches.append(cur_batch)
 
-    with httpx.Client(timeout=timeout, follow_redirects=True) as client:
-        for batch in batches:
-            joined = "\n".join(batch)
-            translated_lines: list[str] = []
-            try:
+    modes = (True, False) if _has_system_proxy() else (True,)
+    http_timeout = httpx.Timeout(connect=min(5.0, timeout), read=timeout, write=timeout, pool=5.0)
+    for batch in batches:
+        joined = "\n".join(batch)
+        translated_lines: list[str] = []
+        try:
+            with httpx.Client(timeout=http_timeout, follow_redirects=True, trust_env=True) as client:
                 raw_out = _google_translate_text(client, joined)
                 translated_lines = [clean_whitespace(line) for line in raw_out.splitlines() if clean_whitespace(line)]
-            except Exception:  # noqa: BLE001
-                translated_lines = []
+        except Exception:  # noqa: BLE001
+            translated_lines = []
 
-            if len(translated_lines) == len(batch):
-                for src, dst in zip(batch, translated_lines):
-                    if dst:
-                        results[src] = dst
-                continue
-
-            # Line count mismatch or batch error -> fallback individually
-            for src in batch:
-                dst = ""
-                try:
-                    dst = clean_whitespace(_google_translate_text(client, src))
-                except Exception:  # noqa: BLE001
-                    dst = ""
-                if not dst:
-                    try:
-                        dst = _mymemory_translate_single(client, src)
-                    except Exception:  # noqa: BLE001
-                        dst = ""
+        if len(translated_lines) == len(batch):
+            for src, dst in zip(batch, translated_lines):
                 if dst:
                     results[src] = dst
+            continue
+
+        # Line count mismatch or batch error -> fallback individually (proxy -> direct MyMemory)
+        for src in batch:
+            dst = ""
+            for trust_env in modes:
+                try:
+                    with httpx.Client(timeout=http_timeout, follow_redirects=True, trust_env=trust_env) as client:
+                        dst = clean_whitespace(_google_translate_text(client, src))
+                        if dst:
+                            break
+                except Exception:  # noqa: BLE001
+                    dst = ""
+            if not dst:
+                for trust_env in reversed(modes):
+                    try:
+                        with httpx.Client(timeout=http_timeout, follow_redirects=True, trust_env=trust_env) as client:
+                            dst = _mymemory_translate_single(client, src)
+                            if dst:
+                                break
+                    except Exception:  # noqa: BLE001
+                        dst = ""
+            if dst:
+                results[src] = dst
 
     return results
 

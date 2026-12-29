@@ -20,24 +20,34 @@ ARXIV_NS = "{http://arxiv.org/schemas/atom}"
 _EXPLICIT_ARXIV_SYNTAX = re.compile(r"\b(ti|au|abs|co|jr|cat|rn|id|all):|\b(AND|OR|ANDNOT)\b")
 
 
-def build_arxiv_query(raw_query: str) -> str:
+def _is_short_phrase(q: str) -> bool:
+    if '"' in q or _EXPLICIT_ARXIV_SYNTAX.search(q):
+        return False
+    words = q.split()
+    return 2 <= len(words) <= 3
+
+
+def build_arxiv_query(raw_query: str, *, exact_phrase: bool = True) -> str:
     q = clean_whitespace(raw_query)
     if not q:
-        return "all:machine AND all:learning"
+        return '(ti:"machine learning" OR abs:"machine learning")'
     if _EXPLICIT_ARXIV_SYNTAX.search(q):
         return q
 
-    # Preserve quoted phrases, AND-join individual tokens across all fields
+    if exact_phrase and _is_short_phrase(q):
+        return f'(ti:"{q}" OR abs:"{q}")'
+
+    # Preserve quoted phrases, AND-join individual tokens across title & abstract (avoiding noisy all:)
     tokens = re.findall(r'"[^"]+"|\S+', q)
     parts: list[str] = []
     for tok in tokens:
         if tok.startswith('"') and tok.endswith('"'):
-            parts.append(f"all:{tok}")
+            parts.append(f"(ti:{tok} OR abs:{tok})")
         else:
             cleaned = tok.strip(",;")
             if cleaned:
-                parts.append(f"all:{cleaned}")
-    return " AND ".join(parts) if parts else f"all:{q}"
+                parts.append(f"(ti:{cleaned} OR abs:{cleaned})")
+    return " AND ".join(parts) if parts else f"(ti:{q} OR abs:{q})"
 
 
 def parse_arxiv_feed(xml_text: str, topic_id: str | None = None) -> list[Paper]:
@@ -124,15 +134,29 @@ class ArxivFetcher(BaseFetcher):
         lookback_days: int = 180,
         topic_id: str | None = None,
     ) -> list[Paper]:
-        search_query = build_arxiv_query(query)
+        q = clean_whitespace(query)
+        limit = max(1, min(50, int(max_results)))
+        search_query = build_arxiv_query(q, exact_phrase=True)
         params = {
             "search_query": search_query,
             "start": 0,
-            "max_results": max(1, min(50, int(max_results))),
+            "max_results": limit,
             "sortBy": "submittedDate",
             "sortOrder": "descending",
         }
         with build_http_client(timeout=22.0) as client:
             resp = client.get(ARXIV_API_URL, params=params)
             resp.raise_for_status()
-            return parse_arxiv_feed(resp.text, topic_id=topic_id)
+            papers = parse_arxiv_feed(resp.text, topic_id=topic_id)
+            if len(papers) < 2 and _is_short_phrase(q):
+                fb_query = build_arxiv_query(q, exact_phrase=False)
+                if fb_query != search_query:
+                    resp2 = client.get(
+                        ARXIV_API_URL,
+                        params={**params, "search_query": fb_query},
+                    )
+                    resp2.raise_for_status()
+                    fb_papers = parse_arxiv_feed(resp2.text, topic_id=topic_id)
+                    seen = {p.paper_id for p in papers}
+                    papers.extend(p for p in fb_papers if p.paper_id not in seen)
+            return papers[:limit]

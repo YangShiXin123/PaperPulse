@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
     QDialog,
     QFileDialog,
     QFormLayout,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -27,7 +28,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .. import __version__
+from .. import AUTHOR_URL, ISSUES_URL, REPO_URL, __app_name__, __author__, __version__
 from ..ai_service import test_ai_connection
 from ..journal_metrics import get_journal_metrics_service, parse_issns
 from ..models import (
@@ -49,13 +50,15 @@ from ..models import (
 )
 from ..storage import DB_FILENAME, default_data_dir
 from ..translator import (
-    expand_search_queries,
+    clear_query_translation_cache,
     has_chinese,
+    translate_query_to_en_strict,
     try_expand_search_queries_offline,
 )
 from ..win_desktop import is_autostart_enabled
 from .issn_picker import JournalIssnPickerDialog
 from .journal_presets import TopJournalPresetDialog
+from .theme import build_app_icon
 
 
 class AITestWorker(QThread):
@@ -78,7 +81,7 @@ _DETACHED_WORKERS: set[QThread] = set()
 
 
 class QueryTranslateWorker(QThread):
-    finished_en = Signal(int, str, str)
+    finished_en = Signal(int, str, str, bool)  # seq, topic_id, translated_en, ok
 
     def __init__(self, seq: int, topic_id: str, raw_query: str, parent=None) -> None:
         super().__init__(parent)
@@ -88,16 +91,16 @@ class QueryTranslateWorker(QThread):
 
     def run(self) -> None:
         try:
-            terms = expand_search_queries(self._raw_query)
-            joined = ", ".join(terms)
+            joined, ok = translate_query_to_en_strict(self._raw_query)
         except Exception:  # noqa: BLE001
-            joined = ""
-        self.finished_en.emit(self._seq, self._topic_id, joined)
+            joined, ok = "", False
+        self.finished_en.emit(self._seq, self._topic_id, joined, ok)
 
 
 class SettingsDialog(QDialog):
     export_starred_bibtex_requested = Signal()
     clear_cache_requested = Signal()
+    open_manual_requested = Signal()
     check_update_requested = Signal()
 
     def __init__(
@@ -139,7 +142,8 @@ class SettingsDialog(QDialog):
         self.tabs.addTab(self._build_topics_tab(), "📚 方向订阅")
         self.tabs.addTab(self._build_desktop_tab(), "🖥️ 桌面与刷新")
         self.tabs.addTab(self._build_ai_tab(), "✨ AI 摘要")
-        self.tabs.setCurrentIndex(max(0, min(2, initial_tab)))
+        self.tabs.addTab(self._build_help_tab(), "❓ 帮助与关于")
+        self.tabs.setCurrentIndex(max(0, min(3, initial_tab)))
         main_layout.addWidget(self.tabs, 1)
 
         # Dialog buttons
@@ -384,7 +388,9 @@ class SettingsDialog(QDialog):
         self.topic_enabled_cb.setChecked(topic.enabled)
         self._loading_topic_form = False
 
-        if has_chinese(topic.query) and not topic.query_en.strip():
+        if has_chinese(topic.query) and (
+            not topic.query_en.strip() or has_chinese(topic.query_en)
+        ):
             self._trigger_query_translation(topic.topic_id, topic.query, mark_initial_auto=True)
 
     def _on_query_text_edited(self, text: str) -> None:
@@ -425,6 +431,7 @@ class SettingsDialog(QDialog):
         if not q or not has_chinese(q):
             return
         self._initial_auto_en.pop(topic.topic_id, None)
+        clear_query_translation_cache(q)
         self._trigger_query_translation(topic.topic_id, q, mark_initial_auto=False)
 
     def _run_debounced_query_translation(self) -> None:
@@ -463,20 +470,25 @@ class SettingsDialog(QDialog):
         self.topic_query_en_edit.setPlaceholderText("正在自动译为英文检索式...")
         worker = QueryTranslateWorker(seq, topic_id, raw_query, parent=self)
         worker.finished_en.connect(
-            lambda s, tid, en, mia=mark_initial_auto: self._on_query_translated(s, tid, en, mia)
+            lambda s, tid, en, ok, mia=mark_initial_auto: self._on_query_translated(s, tid, en, ok, mia)
         )
         worker.finished.connect(lambda w=worker: self._cleanup_translate_worker(w))
         self._translate_workers.append(worker)
         worker.start()
 
     def _on_query_translated(
-        self, seq: int, topic_id: str, translated_en: str, mark_initial_auto: bool
+        self, seq: int, topic_id: str, translated_en: str, ok: bool, mark_initial_auto: bool
     ) -> None:
+        if seq != self._translate_seq:
+            return
+        if not ok or not translated_en or has_chinese(translated_en):
+            self.topic_query_en_edit.setPlaceholderText(
+                "自动翻译超时，请稍后点右侧「重译」或直接手动输入英文检索词"
+            )
+            return
         self.topic_query_en_edit.setPlaceholderText(
             "输入中文后自动译为英文检索式，可直接编辑微调（逗号分隔多个方向）"
         )
-        if seq != self._translate_seq or not translated_en:
-            return
         target_topic = next((t for t in self._topics if t.topic_id == topic_id), None)
         if target_topic is None:
             return
@@ -773,11 +785,6 @@ class SettingsDialog(QDialog):
         clear_btn.setObjectName("SecondaryBtn")
         clear_btn.clicked.connect(self._confirm_clear_cache)
         maint_row.addWidget(clear_btn)
-
-        self.check_update_btn = QPushButton(f"⬆️ 检查更新 (v{__version__})")
-        self.check_update_btn.setObjectName("SecondaryBtn")
-        self.check_update_btn.clicked.connect(self.check_update_requested.emit)
-        maint_row.addWidget(self.check_update_btn)
         maint_row.addStretch(1)
         layout.addLayout(maint_row)
         return page
@@ -915,6 +922,100 @@ class SettingsDialog(QDialog):
         self.ai_test_status.setWordWrap(True)
         test_row.addWidget(self.ai_test_status, 1)
         layout.addLayout(test_row)
+
+        layout.addStretch(1)
+        return page
+
+    # ------------------------------------------------------------------ Tab 4
+    def _build_help_tab(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(16, 16, 16, 14)
+        layout.setSpacing(14)
+
+        # App branding header
+        header = QHBoxLayout()
+        header.setSpacing(14)
+
+        icon_lbl = QLabel()
+        icon_lbl.setPixmap(build_app_icon(64).pixmap(60, 60))
+        icon_lbl.setFixedSize(60, 60)
+        icon_lbl.setScaledContents(True)
+        header.addWidget(icon_lbl)
+
+        title_col = QVBoxLayout()
+        title_col.setSpacing(3)
+        name_lbl = QLabel(f"{__app_name__}  v{__version__}")
+        name_lbl.setStyleSheet("font-size: 18px; font-weight: 700;")
+        title_col.addWidget(name_lbl)
+
+        sub_lbl = QLabel("Windows 桌面最新文献追踪小组件 · 五源聚合 · 中英双语 · 离线 2.3 万刊分区")
+        sub_lbl.setObjectName("MutedLabel")
+        sub_lbl.setWordWrap(True)
+        title_col.addWidget(sub_lbl)
+        header.addLayout(title_col, 1)
+        layout.addLayout(header)
+
+        div1 = QFrame()
+        div1.setObjectName("DividerLine")
+        layout.addWidget(div1)
+
+        # Help actions: Manual, Update Check, Issue Feedback, GitHub
+        actions_title = QLabel("说明文档与软件更新")
+        actions_title.setStyleSheet("font-size: 13.5px; font-weight: 700;")
+        layout.addWidget(actions_title)
+
+        action_row = QHBoxLayout()
+        action_row.setSpacing(8)
+
+        self.open_manual_btn = QPushButton("📖 打开使用说明书（图文版）")
+        self.open_manual_btn.setObjectName("PrimaryBtn")
+        self.open_manual_btn.clicked.connect(self.open_manual_requested.emit)
+        action_row.addWidget(self.open_manual_btn)
+
+        self.check_update_btn = QPushButton(f"⬆️ 检查更新 (v{__version__})")
+        self.check_update_btn.setObjectName("SecondaryBtn")
+        self.check_update_btn.clicked.connect(self.check_update_requested.emit)
+        action_row.addWidget(self.check_update_btn)
+
+        issue_btn = QPushButton("🐛 反馈问题 / 提建议")
+        issue_btn.setObjectName("SecondaryBtn")
+        issue_btn.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(ISSUES_URL)))
+        action_row.addWidget(issue_btn)
+
+        action_row.addStretch(1)
+        layout.addLayout(action_row)
+
+        manual_hint = QLabel(
+            "说明文档包含功能总览、中英文检索式、离线 ISSN 简写查刊、顶刊预设、AI 速读、Zotero 导出与缓存目录管理。"
+        )
+        manual_hint.setObjectName("MutedLabel")
+        manual_hint.setWordWrap(True)
+        layout.addWidget(manual_hint)
+
+        div2 = QFrame()
+        div2.setObjectName("DividerLine")
+        layout.addWidget(div2)
+
+        # Author & Open-Source Attribution
+        author_title = QLabel("作者信息与开源致谢")
+        author_title.setStyleSheet("font-size: 13.5px; font-weight: 700;")
+        layout.addWidget(author_title)
+
+        author_info = QLabel(
+            f"<p style='line-height:1.85; margin:0;'>"
+            f"<b>作者：</b><a href='{AUTHOR_URL}' style='color:#60A5FA; text-decoration:none;'>{__author__}</a><br/>"
+            f"<b>GitHub 仓库：</b><a href='{REPO_URL}' style='color:#60A5FA; text-decoration:none;'>{REPO_URL}</a><br/>"
+            f"<b>开源协议：</b>MIT License（欢迎 Star、提交 Issue 与 Pull Request 共同维护）<br/>"
+            f"<b>文献数据源：</b>arXiv · OpenAlex · PubMed · Crossref · 通用 RSS<br/>"
+            f"<b>期刊指标库：</b>内置 22,980 本期刊离线索引（JCR 2025 IF/分区 + 2026 新锐分区，致谢 lcpmgh/journal）"
+            f"</p>"
+        )
+        author_info.setTextFormat(Qt.TextFormat.RichText)
+        author_info.setOpenExternalLinks(True)
+        author_info.setWordWrap(True)
+        author_info.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
+        layout.addWidget(author_info)
 
         layout.addStretch(1)
         return page

@@ -174,30 +174,41 @@ class OpenAlexFetcher(BaseFetcher):
         )
 
         with build_http_client(timeout=22.0) as client:
-            params = {
-                "filter": (
-                    f"title_and_abstract.search:{q},"
-                    f"from_publication_date:{start_date},"
-                    f"to_publication_date:{today}"
-                ),
-                "sort": "publication_date:desc",
-                "per-page": per_page,
-                "select": select_fields,
-            }
-            resp = client.get(OPENALEX_WORKS_URL, params=params)
-            resp.raise_for_status()
-            papers = parse_openalex_response(resp.json(), topic_id=topic_id)
+            is_short_phrase = (
+                '"' not in q
+                and not re.search(r"\b(AND|OR|NOT)\b", q)
+                and 2 <= len(q.split()) <= 3
+            )
+            primary_q = f'"{q}"' if is_short_phrase else q
 
-            # Fallback without lookback cutoff if the topic is niche
+            def _run(search_expr: str, with_lookback: bool) -> list[Paper]:
+                flt = f"title_and_abstract.search:{search_expr},to_publication_date:{today}"
+                if with_lookback:
+                    flt = (
+                        f"title_and_abstract.search:{search_expr},"
+                        f"from_publication_date:{start_date},"
+                        f"to_publication_date:{today}"
+                    )
+                resp = client.get(
+                    OPENALEX_WORKS_URL,
+                    params={
+                        "filter": flt,
+                        "sort": "publication_date:desc",
+                        "per-page": per_page,
+                        "select": select_fields,
+                    },
+                )
+                resp.raise_for_status()
+                return parse_openalex_response(resp.json(), topic_id=topic_id)
+
+            papers = _run(primary_q, with_lookback=True)
             if not papers:
-                fallback_params = {
-                    "filter": f"title_and_abstract.search:{q},to_publication_date:{today}",
-                    "sort": "publication_date:desc",
-                    "per-page": per_page,
-                    "select": select_fields,
-                }
-                resp2 = client.get(OPENALEX_WORKS_URL, params=fallback_params)
-                resp2.raise_for_status()
-                papers = parse_openalex_response(resp2.json(), topic_id=topic_id)
+                papers = _run(primary_q, with_lookback=False)
+            if len(papers) < 2 and is_short_phrase:
+                fb = _run(q, with_lookback=True)
+                if not fb:
+                    fb = _run(q, with_lookback=False)
+                seen = {p.paper_id for p in papers}
+                papers.extend(p for p in fb if p.paper_id not in seen)
 
-        return papers
+        return papers[:per_page]

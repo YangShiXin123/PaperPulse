@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
+import math
+import re
 import threading
 import time
 
@@ -91,18 +93,117 @@ def deduplicate_papers(papers: list[Paper]) -> list[Paper]:
     return merged
 
 
+_QUERY_SYNTAX_RE = re.compile(r"\b(ti|au|abs|co|jr|cat|rn|id|all):|\[[^\]]+\]|\b(OR|ANDNOT)\b")
+_STOPWORDS = {
+    "of", "in", "for", "the", "and", "on", "to", "a", "an", "with", "by", "from", "via", "using", "based",
+}
+
+
+def _token_pattern(token: str) -> re.Pattern[str]:
+    low = token.lower().strip()
+    if len(low) <= 4 or any(ord(c) > 127 for c in low):
+        return re.compile(rf"(?<![a-z0-9]){re.escape(low)}s?(?![a-z0-9])", re.IGNORECASE)
+    root = low
+    for suf in ("ings", "ing", "ies", "es", "s"):
+        if root.endswith(suf) and len(root) - len(suf) >= 4:
+            root = root[: -len(suf)]
+            break
+    # Word-start boundary prevents 'electromagnetic' from falsely matching 'magnetic'
+    return re.compile(rf"(?<![a-z0-9]){re.escape(root)}[a-z0-9]*", re.IGNORECASE)
+
+
+def _phrase_pattern(phrase: str) -> re.Pattern[str]:
+    words = [w for w in re.split(r"[\s\-]+", phrase.strip()) if w]
+    if not words:
+        return re.compile(r"$^")
+    parts: list[str] = []
+    for i, w in enumerate(words):
+        low = w.lower()
+        if i == len(words) - 1 and len(low) >= 4 and low.endswith("s"):
+            parts.append(re.escape(low[:-1]) + r"[a-z]*")
+        else:
+            parts.append(re.escape(low))
+    joined = r"[\s\-]+".join(parts)
+    return re.compile(rf"(?<![a-z0-9]){joined}(?![a-z0-9])", re.IGNORECASE)
+
+
+def filter_relevant_papers(papers: list[Paper], query: str, *, limit: int | None = None) -> list[Paper]:
+    """Filter out loose OR/stemming noise while preserving genuinely relevant keyword matches."""
+    q = (query or "").strip()
+    if not papers or not q or _QUERY_SYNTAX_RE.search(q):
+        return papers[:limit] if limit else papers
+
+    quoted_phrases = [p.strip() for p in re.findall(r'"([^"]+)"', q) if p.strip()]
+    remainder = re.sub(r'"[^"]+"', " ", q)
+    raw_words = re.findall(r"[A-Za-z0-9\u4e00-\u9fff]+(?:['\-][A-Za-z0-9]+)*", remainder)
+    tokens = [w for w in raw_words if w.lower() not in _STOPWORDS]
+
+    quoted_pats = [_phrase_pattern(p) for p in quoted_phrases]
+    token_pats = [_token_pattern(t) for t in tokens]
+
+    is_short_compound = not quoted_phrases and 2 <= len(raw_words) <= 3 and len(tokens) >= 2
+    compound_pat = _phrase_pattern(" ".join(raw_words)) if is_short_compound else None
+
+    tier1_exact: list[Paper] = []
+    tier2_title_all: list[Paper] = []
+    tier3_broad: list[Paper] = []
+
+    for paper in papers:
+        title_txt = paper.title or ""
+        haystack = f"{title_txt} {paper.abstract or ''} {' '.join(paper.categories or [])}"
+
+        if any(not pat.search(haystack) for pat in quoted_pats):
+            continue
+
+        if is_short_compound and compound_pat is not None:
+            if compound_pat.search(haystack):
+                tier1_exact.append(paper)
+            elif all(pat.search(title_txt) for pat in token_pats):
+                tier2_title_all.append(paper)
+            elif all(pat.search(haystack) for pat in token_pats):
+                tier3_broad.append(paper)
+            continue
+
+        if len(token_pats) == 1:
+            if token_pats[0].search(haystack):
+                tier1_exact.append(paper)
+            continue
+
+        if token_pats:
+            has_abs = bool((paper.abstract or "").strip())
+            matched = sum(1 for pat in token_pats if pat.search(haystack))
+            needed = max(2, math.ceil(0.75 * len(token_pats))) if has_abs else max(2, math.ceil(0.6 * len(token_pats)))
+            if matched >= len(token_pats):
+                tier1_exact.append(paper)
+            elif matched >= needed:
+                tier2_title_all.append(paper)
+            continue
+
+        tier1_exact.append(paper)
+
+    if is_short_compound:
+        strong = tier1_exact + tier2_title_all
+        # Keep broad scattered-abstract matches only if exact phrase/title matches are scarce
+        result = strong if len(strong) >= 2 else (strong + tier3_broad)
+    else:
+        result = tier1_exact + tier2_title_all
+
+    return result[:limit] if limit else result
+
+
 def _call_fetcher(task: _FetchTask) -> list[Paper]:
     fetcher = FETCHER_REGISTRY.get(task.source_name)
     if fetcher is None:
         return []
     if task.source_name == SOURCE_CROSSREF and isinstance(fetcher, CrossrefFetcher):
-        return fetcher.fetch(
+        raw = fetcher.fetch(
             task.query,
             max_results=task.max_results,
             lookback_days=task.lookback_days,
             topic_id=task.topic_id,
             issns=task.issns or None,
         )
+        return filter_relevant_papers(raw, task.query, limit=task.max_results) if task.query.strip() else raw
     if task.source_name == SOURCE_RSS and isinstance(fetcher, RssFetcher):
         return fetcher.fetch(
             task.query,
@@ -111,12 +212,13 @@ def _call_fetcher(task: _FetchTask) -> list[Paper]:
             topic_id=task.topic_id,
             rss_urls=task.rss_urls or None,
         )
-    return fetcher.fetch(
+    raw = fetcher.fetch(
         task.query,
         max_results=task.max_results,
         lookback_days=task.lookback_days,
         topic_id=task.topic_id,
     )
+    return filter_relevant_papers(raw, task.query, limit=task.max_results) if task.query.strip() else raw
 
 
 def _execute_task(task: _FetchTask) -> list[Paper]:

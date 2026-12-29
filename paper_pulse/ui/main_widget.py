@@ -5,9 +5,9 @@ from pathlib import Path
 
 from PySide6.QtCore import QEvent, QPoint, QRect, Qt, QTimer, QUrl
 from PySide6.QtGui import QCloseEvent, QDesktopServices, QGuiApplication, QMouseEvent, QResizeEvent
-from PySide6.QtWidgets import QApplication, QFileDialog, QLabel, QMenu, QMessageBox, QPushButton, QSizePolicy, QWidget
+from PySide6.QtWidgets import QApplication, QFileDialog, QLabel, QMessageBox, QPushButton, QSizePolicy, QWidget
 
-from .. import ISSUES_URL, ONLINE_MANUAL_URL, RELEASES_PAGE_URL, __version__
+from .. import ONLINE_MANUAL_URL, RELEASES_PAGE_URL, __version__
 from ..bibtex import paper_to_bibtex, papers_to_bibtex
 from ..journal_metrics import normalize_issn
 from ..models import (
@@ -81,7 +81,7 @@ class PaperPulseWidget(MainWidgetUIMixin, QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
         self.setMouseTracking(True)
-        self.setMinimumSize(435, 480)
+        self.setMinimumSize(415, 480)
 
         self._build_ui()
         self.shell.setMouseTracking(True)
@@ -112,7 +112,6 @@ class PaperPulseWidget(MainWidgetUIMixin, QWidget):
         self.autohide_btn.toggled.connect(self._toggle_edge_auto_hide)
         self.refresh_btn.clicked.connect(self.trigger_sync)
         self.settings_btn.clicked.connect(lambda: self.open_settings(0))
-        self.help_btn.clicked.connect(self._show_help_menu)
         self.add_topic_btn.clicked.connect(lambda: self.open_settings(0))
         self.hide_btn.clicked.connect(self.hide_to_tray)
 
@@ -627,6 +626,7 @@ class PaperPulseWidget(MainWidgetUIMixin, QWidget):
         dlg.setStyleSheet(build_stylesheet(self.settings.theme))
         dlg.export_starred_bibtex_requested.connect(lambda: self.export_bibtex(starred_only=True))
         dlg.clear_cache_requested.connect(self._clear_cache)
+        dlg.open_manual_requested.connect(self.open_user_manual)
         dlg.check_update_requested.connect(lambda: self.check_for_updates(silent=False))
         accepted = dlg.exec() == SettingsDialog.DialogCode.Accepted
         self._dialog_open = False
@@ -754,30 +754,6 @@ class PaperPulseWidget(MainWidgetUIMixin, QWidget):
         self.update_banner.setVisible(False)
 
     # ------------------------------------------------------------------ Help & About
-    def _show_help_menu(self) -> None:
-        self._dialog_open = True
-        self.dock.expand()
-        menu = QMenu(self)
-        menu.setStyleSheet(build_stylesheet(self.settings.theme))
-
-        act_manual = menu.addAction("📖 使用说明书（图文版）")
-        act_manual.triggered.connect(self.open_user_manual)
-
-        act_update = menu.addAction(f"⬆️ 检查更新...（当前 v{__version__}）")
-        act_update.triggered.connect(lambda: self.check_for_updates(silent=False))
-
-        menu.addSeparator()
-
-        act_issue = menu.addAction("🐛 反馈问题 / 提建议")
-        act_issue.triggered.connect(lambda: QDesktopServices.openUrl(QUrl(ISSUES_URL)))
-
-        act_about = menu.addAction("ℹ️ 作者信息与关于 PaperPulse")
-        act_about.triggered.connect(self.open_about_dialog)
-
-        pos = self.help_btn.mapToGlobal(QPoint(0, self.help_btn.height() + 4))
-        menu.exec(pos)
-        self._dialog_open = False
-
     def open_user_manual(self) -> None:
         app_dir = get_app_dir()
         for candidate in (
