@@ -1,0 +1,994 @@
+from __future__ import annotations
+
+import copy
+from pathlib import Path
+from typing import Callable
+
+from PySide6.QtCore import Qt, QThread, QTimer, QUrl, Signal
+from PySide6.QtGui import QDesktopServices
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QFileDialog,
+    QFormLayout,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QMessageBox,
+    QPlainTextEdit,
+    QPushButton,
+    QSlider,
+    QSpinBox,
+    QTabWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from ..ai_service import test_ai_connection
+from ..journal_metrics import get_journal_metrics_service, parse_issns
+from ..models import (
+    AI_PROVIDER_PRESETS,
+    AISettings,
+    ALL_SOURCES,
+    AppSettings,
+    DESKTOP_MODE_DESKTOP,
+    DESKTOP_MODE_NORMAL,
+    DESKTOP_MODE_TOP,
+    KEYWORD_SOURCES,
+    SOURCE_ARXIV,
+    SOURCE_CROSSREF,
+    SOURCE_OPENALEX,
+    SOURCE_PUBMED,
+    SOURCE_RSS,
+    TOPIC_PALETTE,
+    TopicSubscription,
+)
+from ..storage import DB_FILENAME, default_data_dir
+from ..translator import (
+    expand_search_queries,
+    has_chinese,
+    try_expand_search_queries_offline,
+)
+from ..win_desktop import is_autostart_enabled
+from .issn_picker import JournalIssnPickerDialog
+from .journal_presets import TopJournalPresetDialog
+
+
+class AITestWorker(QThread):
+    finished_ok = Signal(str)
+    finished_err = Signal(str)
+
+    def __init__(self, ai_settings: AISettings, parent=None) -> None:
+        super().__init__(parent)
+        self._ai_settings = ai_settings
+
+    def run(self) -> None:
+        try:
+            reply = test_ai_connection(self._ai_settings)
+            self.finished_ok.emit(reply)
+        except Exception as exc:  # noqa: BLE001
+            self.finished_err.emit(str(exc))
+
+
+_DETACHED_WORKERS: set[QThread] = set()
+
+
+class QueryTranslateWorker(QThread):
+    finished_en = Signal(int, str, str)
+
+    def __init__(self, seq: int, topic_id: str, raw_query: str, parent=None) -> None:
+        super().__init__(parent)
+        self._seq = seq
+        self._topic_id = topic_id
+        self._raw_query = raw_query
+
+    def run(self) -> None:
+        try:
+            terms = expand_search_queries(self._raw_query)
+            joined = ", ".join(terms)
+        except Exception:  # noqa: BLE001
+            joined = ""
+        self.finished_en.emit(self._seq, self._topic_id, joined)
+
+
+class SettingsDialog(QDialog):
+    export_starred_bibtex_requested = Signal()
+    clear_cache_requested = Signal()
+
+    def __init__(
+        self,
+        topics: list[TopicSubscription],
+        settings: AppSettings,
+        *,
+        initial_tab: int = 0,
+        current_data_dir: str = "",
+        migrate_data_dir_fn: Callable[[str, bool], tuple[bool, str]] | None = None,
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self.setObjectName("SettingsDialog")
+        self.setWindowTitle("PaperPulse 设置与订阅管理")
+        self.resize(750, 650)
+        self.setMinimumSize(680, 585)
+
+        self._topics: list[TopicSubscription] = copy.deepcopy(topics)
+        self._settings: AppSettings = copy.deepcopy(settings)
+        self._settings.autostart = is_autostart_enabled()
+        self._current_data_dir: str = str(Path(current_data_dir).resolve()) if current_data_dir else str(default_data_dir())
+        self._migrate_data_dir_fn = migrate_data_dir_fn
+        self._loading_topic_form = False
+        self._test_worker: AITestWorker | None = None
+        self._translate_workers: list[QueryTranslateWorker] = []
+        self._translate_seq = 0
+        self._initial_auto_en: dict[str, str] = {}
+        self._translate_timer = QTimer(self)
+        self._translate_timer.setSingleShot(True)
+        self._translate_timer.setInterval(480)
+        self._translate_timer.timeout.connect(self._run_debounced_query_translation)
+
+        main_layout = QVBoxLayout(self)
+        main_layout.setContentsMargins(14, 14, 14, 14)
+        main_layout.setSpacing(12)
+
+        self.tabs = QTabWidget()
+        self.tabs.addTab(self._build_topics_tab(), "📚 方向订阅")
+        self.tabs.addTab(self._build_desktop_tab(), "🖥️ 桌面与刷新")
+        self.tabs.addTab(self._build_ai_tab(), "✨ AI 摘要")
+        self.tabs.setCurrentIndex(max(0, min(2, initial_tab)))
+        main_layout.addWidget(self.tabs, 1)
+
+        # Dialog buttons
+        btn_row = QHBoxLayout()
+        btn_row.addStretch(1)
+
+        cancel_btn = QPushButton("取消")
+        cancel_btn.setObjectName("SecondaryBtn")
+        cancel_btn.clicked.connect(self.reject)
+        btn_row.addWidget(cancel_btn)
+
+        save_btn = QPushButton("保存并应用")
+        save_btn.setObjectName("PrimaryBtn")
+        save_btn.clicked.connect(self._on_save)
+        btn_row.addWidget(save_btn)
+        main_layout.addLayout(btn_row)
+
+        self._refresh_topic_list(select_row=0 if self._topics else -1)
+
+    # ------------------------------------------------------------------ Tab 1
+    def _build_topics_tab(self) -> QWidget:
+        page = QWidget()
+        layout = QHBoxLayout(page)
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setSpacing(12)
+
+        # Left column: topic list + actions
+        left_col = QVBoxLayout()
+        left_col.setSpacing(8)
+
+        left_col.addWidget(QLabel("已订阅的研究方向"))
+        self.topic_list = QListWidget()
+        self.topic_list.currentRowChanged.connect(self._on_topic_selected)
+        left_col.addWidget(self.topic_list, 1)
+
+        list_btns = QHBoxLayout()
+        list_btns.setSpacing(6)
+        add_btn = QPushButton("＋ 新增")
+        add_btn.setObjectName("PrimaryBtn")
+        add_btn.clicked.connect(self._add_topic)
+        list_btns.addWidget(add_btn)
+
+        del_btn = QPushButton("删除")
+        del_btn.setObjectName("SecondaryBtn")
+        del_btn.clicked.connect(self._delete_topic)
+        list_btns.addWidget(del_btn)
+
+        up_btn = QPushButton("↑")
+        up_btn.setObjectName("SecondaryBtn")
+        up_btn.setToolTip("上移")
+        up_btn.clicked.connect(lambda: self._move_topic(-1))
+        list_btns.addWidget(up_btn)
+
+        down_btn = QPushButton("↓")
+        down_btn.setObjectName("SecondaryBtn")
+        down_btn.setToolTip("下移")
+        down_btn.clicked.connect(lambda: self._move_topic(1))
+        list_btns.addWidget(down_btn)
+        left_col.addLayout(list_btns)
+
+        layout.addLayout(left_col, 4)
+
+        # Right column: topic editor form
+        right_col = QVBoxLayout()
+        right_col.setSpacing(8)
+        right_col.addWidget(QLabel("方向配置详情"))
+
+        form = QFormLayout()
+        form.setSpacing(10)
+
+        self.topic_name_edit = QLineEdit()
+        self.topic_name_edit.setPlaceholderText("例如：光声/超声影像 AI")
+        self.topic_name_edit.textChanged.connect(self._sync_topic_from_form)
+        form.addRow("显示名称：", self.topic_name_edit)
+
+        self.topic_query_edit = QLineEdit()
+        self.topic_query_edit.setPlaceholderText("支持中英文，多个并列方向用「、」或「,」隔开（纯追刊/RSS可留空）")
+        self.topic_query_edit.textChanged.connect(self._sync_topic_from_form)
+        self.topic_query_edit.textEdited.connect(self._on_query_text_edited)
+        form.addRow("检索关键词：", self.topic_query_edit)
+
+        query_en_row = QHBoxLayout()
+        query_en_row.setSpacing(6)
+        self.topic_query_en_edit = QLineEdit()
+        self.topic_query_en_edit.setPlaceholderText("输入中文后自动译为英文检索式，可直接编辑微调（逗号分隔多个方向）")
+        self.topic_query_en_edit.textChanged.connect(self._sync_topic_from_form)
+        self.topic_query_en_edit.textEdited.connect(self._on_query_en_edited)
+        query_en_row.addWidget(self.topic_query_en_edit, 1)
+
+        self.retranslate_query_btn = QPushButton("🔄 重译")
+        self.retranslate_query_btn.setObjectName("SecondaryBtn")
+        self.retranslate_query_btn.setToolTip("按上方中文关键词重新自动翻译为英文检索式")
+        self.retranslate_query_btn.clicked.connect(self._retranslate_current_query)
+        query_en_row.addWidget(self.retranslate_query_btn)
+        form.addRow("英文检索式：", query_en_row)
+
+        q_hint = QLabel("中文会自动译为英文检索式，可直接修改补充（如加缩写 TLS, mIHC）；空格 = AND，顿号「、」或逗号「,」= OR。")
+        q_hint.setObjectName("MutedLabel")
+        q_hint.setWordWrap(True)
+        form.addRow("", q_hint)
+
+        sources_col = QVBoxLayout()
+        sources_col.setSpacing(4)
+        sources_r1 = QHBoxLayout()
+        sources_r1.setSpacing(10)
+        self.src_arxiv_cb = QCheckBox("arXiv")
+        self.src_openalex_cb = QCheckBox("OpenAlex")
+        self.src_pubmed_cb = QCheckBox("PubMed")
+        for cb in (self.src_arxiv_cb, self.src_openalex_cb, self.src_pubmed_cb):
+            cb.stateChanged.connect(self._sync_topic_from_form)
+            sources_r1.addWidget(cb)
+        sources_r1.addStretch(1)
+
+        sources_r2 = QHBoxLayout()
+        sources_r2.setSpacing(10)
+        self.src_crossref_cb = QCheckBox("Crossref（支持期刊 ISSN）")
+        self.src_rss_cb = QCheckBox("通用 RSS")
+        for cb in (self.src_crossref_cb, self.src_rss_cb):
+            cb.stateChanged.connect(self._sync_topic_from_form)
+            sources_r2.addWidget(cb)
+        sources_r2.addStretch(1)
+        sources_col.addLayout(sources_r1)
+        sources_col.addLayout(sources_r2)
+        form.addRow("数据源：", sources_col)
+
+        issn_row = QHBoxLayout()
+        issn_row.setSpacing(6)
+        self.topic_issns_edit = QLineEdit()
+        self.topic_issns_edit.setPlaceholderText("可选，逗号分隔，如：0278-0062, 1361-8415")
+        self.topic_issns_edit.textChanged.connect(self._sync_topic_from_form)
+        issn_row.addWidget(self.topic_issns_edit, 1)
+
+        self.pick_issn_btn = QPushButton("🔍 查期刊ISSN")
+        self.pick_issn_btn.setObjectName("SecondaryBtn")
+        self.pick_issn_btn.setToolTip("从内置 2.3 万刊离线库按期刊名搜索并填入 ISSN")
+        self.pick_issn_btn.clicked.connect(self._open_issn_picker)
+        issn_row.addWidget(self.pick_issn_btn)
+
+        self.preset_btn = QPushButton("⭐ 顶刊预设")
+        self.preset_btn.setObjectName("SecondaryBtn")
+        self.preset_btn.setToolTip("一键添加 Nature / IEEE 直连 RSS 与 Optica / SPIE / Elsevier 期刊 ISSN")
+        self.preset_btn.clicked.connect(self._open_top_journal_presets)
+        issn_row.addWidget(self.preset_btn)
+        form.addRow("追更期刊 ISSN：", issn_row)
+
+        self.topic_rss_edit = QPlainTextEdit()
+        self.topic_rss_edit.setPlaceholderText(
+            "可选，每行一条 RSS / Atom 链接（支持 WoS / Springer / Nature / IEEE 等）\n"
+            "例如：https://www.nature.com/nature.rss"
+        )
+        self.topic_rss_edit.setMaximumHeight(70)
+        self.topic_rss_edit.textChanged.connect(self._sync_topic_from_form)
+        form.addRow("RSS 订阅链接：", self.topic_rss_edit)
+
+        self.topic_max_spin = QSpinBox()
+        self.topic_max_spin.setRange(3, 40)
+        self.topic_max_spin.setSuffix(" 篇 / 源")
+        self.topic_max_spin.valueChanged.connect(self._sync_topic_from_form)
+        form.addRow("单源抓取数：", self.topic_max_spin)
+
+        self.topic_color_combo = QComboBox()
+        color_names = [
+            ("靛蓝 #5B8CFF", TOPIC_PALETTE[0]),
+            ("翡翠 #2CC59B", TOPIC_PALETTE[1]),
+            ("紫罗兰 #A67BFF", TOPIC_PALETTE[2]),
+            ("琥珀 #F59E0B", TOPIC_PALETTE[3]),
+            ("玫红 #EC4899", TOPIC_PALETTE[4]),
+            ("青蓝 #06B6D4", TOPIC_PALETTE[5]),
+        ]
+        for label, hex_code in color_names:
+            self.topic_color_combo.addItem(label, hex_code)
+        self.topic_color_combo.currentIndexChanged.connect(self._sync_topic_from_form)
+        form.addRow("标签颜色：", self.topic_color_combo)
+
+        self.topic_enabled_cb = QCheckBox("启用该方向定时抓取")
+        self.topic_enabled_cb.stateChanged.connect(self._sync_topic_from_form)
+        form.addRow("状态：", self.topic_enabled_cb)
+
+        right_col.addLayout(form)
+        right_col.addStretch(1)
+        layout.addLayout(right_col, 6)
+        return page
+
+    def _refresh_topic_list(self, select_row: int = -1) -> None:
+        self._loading_topic_form = True
+        self.topic_list.clear()
+        for topic in self._topics:
+            prefix = "● " if topic.enabled else "○ "
+            item = QListWidgetItem(f"{prefix}{topic.name or '(未命名)'}")
+            item.setToolTip(f"{topic.query}\n数据源: {', '.join(topic.sources)}")
+            self.topic_list.addItem(item)
+        self._loading_topic_form = False
+
+        if 0 <= select_row < self.topic_list.count():
+            self.topic_list.setCurrentRow(select_row)
+        else:
+            self._set_topic_editor_enabled(False)
+
+    def _set_topic_editor_enabled(self, enabled: bool) -> None:
+        for w in (
+            self.topic_name_edit,
+            self.topic_query_edit,
+            self.topic_query_en_edit,
+            self.retranslate_query_btn,
+            self.src_arxiv_cb,
+            self.src_openalex_cb,
+            self.src_pubmed_cb,
+            self.src_crossref_cb,
+            self.src_rss_cb,
+            self.topic_issns_edit,
+            self.pick_issn_btn,
+            self.preset_btn,
+            self.topic_rss_edit,
+            self.topic_max_spin,
+            self.topic_color_combo,
+            self.topic_enabled_cb,
+        ):
+            w.setEnabled(enabled)
+
+    def _on_topic_selected(self, row: int) -> None:
+        self._translate_timer.stop()
+        if row < 0 or row >= len(self._topics):
+            self._set_topic_editor_enabled(False)
+            return
+        self._set_topic_editor_enabled(True)
+        self._loading_topic_form = True
+        topic = self._topics[row]
+        self.topic_name_edit.setText(topic.name)
+        self.topic_query_edit.setText(topic.query)
+        self.topic_query_en_edit.setText(topic.query_en)
+        self.retranslate_query_btn.setEnabled(has_chinese(topic.query))
+        self.src_arxiv_cb.setChecked(SOURCE_ARXIV in topic.sources)
+        self.src_openalex_cb.setChecked(SOURCE_OPENALEX in topic.sources)
+        self.src_pubmed_cb.setChecked(SOURCE_PUBMED in topic.sources)
+        self.src_crossref_cb.setChecked(SOURCE_CROSSREF in topic.sources)
+        self.src_rss_cb.setChecked(SOURCE_RSS in topic.sources)
+        self.topic_issns_edit.setText(", ".join(topic.issns))
+        self.topic_rss_edit.setPlainText("\n".join(topic.rss_urls))
+        self.topic_max_spin.setValue(topic.max_results)
+        idx = self.topic_color_combo.findData(topic.color)
+        self.topic_color_combo.setCurrentIndex(idx if idx >= 0 else 0)
+        self.topic_enabled_cb.setChecked(topic.enabled)
+        self._loading_topic_form = False
+
+        if has_chinese(topic.query) and not topic.query_en.strip():
+            self._trigger_query_translation(topic.topic_id, topic.query, mark_initial_auto=True)
+
+    def _on_query_text_edited(self, text: str) -> None:
+        row = self.topic_list.currentRow()
+        if row < 0 or row >= len(self._topics):
+            return
+        topic = self._topics[row]
+        self._initial_auto_en.pop(topic.topic_id, None)
+        q = text.strip()
+        self.retranslate_query_btn.setEnabled(has_chinese(q))
+        self._translate_seq += 1
+
+        if not q or not has_chinese(q):
+            self._translate_timer.stop()
+            self._set_query_en_programmatically(topic, "")
+            return
+
+        terms, all_resolved = try_expand_search_queries_offline(q)
+        if all_resolved:
+            self._translate_timer.stop()
+            self._set_query_en_programmatically(topic, ", ".join(terms))
+        else:
+            self._translate_timer.start()
+
+    def _on_query_en_edited(self, _text: str) -> None:
+        self._translate_timer.stop()
+        self._translate_seq += 1
+        row = self.topic_list.currentRow()
+        if 0 <= row < len(self._topics):
+            self._initial_auto_en.pop(self._topics[row].topic_id, None)
+
+    def _retranslate_current_query(self) -> None:
+        row = self.topic_list.currentRow()
+        if row < 0 or row >= len(self._topics):
+            return
+        topic = self._topics[row]
+        q = self.topic_query_edit.text().strip()
+        if not q or not has_chinese(q):
+            return
+        self._initial_auto_en.pop(topic.topic_id, None)
+        self._trigger_query_translation(topic.topic_id, q, mark_initial_auto=False)
+
+    def _run_debounced_query_translation(self) -> None:
+        row = self.topic_list.currentRow()
+        if row < 0 or row >= len(self._topics):
+            return
+        topic = self._topics[row]
+        q = self.topic_query_edit.text().strip()
+        if q and has_chinese(q):
+            self._trigger_query_translation(topic.topic_id, q, mark_initial_auto=False)
+
+    def _set_query_en_programmatically(self, topic: TopicSubscription, value: str) -> None:
+        topic.query_en = value.strip()
+        row = self.topic_list.currentRow()
+        if 0 <= row < len(self._topics) and self._topics[row].topic_id == topic.topic_id:
+            self._loading_topic_form = True
+            self.topic_query_en_edit.setText(topic.query_en)
+            self._loading_topic_form = False
+
+    def _trigger_query_translation(
+        self, topic_id: str, raw_query: str, *, mark_initial_auto: bool
+    ) -> None:
+        terms, all_resolved = try_expand_search_queries_offline(raw_query)
+        target_topic = next((t for t in self._topics if t.topic_id == topic_id), None)
+        if target_topic is None:
+            return
+        if all_resolved:
+            joined = ", ".join(terms)
+            if mark_initial_auto:
+                self._initial_auto_en[topic_id] = joined
+            self._set_query_en_programmatically(target_topic, joined)
+            return
+
+        self._translate_seq += 1
+        seq = self._translate_seq
+        self.topic_query_en_edit.setPlaceholderText("正在自动译为英文检索式...")
+        worker = QueryTranslateWorker(seq, topic_id, raw_query, parent=self)
+        worker.finished_en.connect(
+            lambda s, tid, en, mia=mark_initial_auto: self._on_query_translated(s, tid, en, mia)
+        )
+        worker.finished.connect(lambda w=worker: self._cleanup_translate_worker(w))
+        self._translate_workers.append(worker)
+        worker.start()
+
+    def _on_query_translated(
+        self, seq: int, topic_id: str, translated_en: str, mark_initial_auto: bool
+    ) -> None:
+        self.topic_query_en_edit.setPlaceholderText(
+            "输入中文后自动译为英文检索式，可直接编辑微调（逗号分隔多个方向）"
+        )
+        if seq != self._translate_seq or not translated_en:
+            return
+        target_topic = next((t for t in self._topics if t.topic_id == topic_id), None)
+        if target_topic is None:
+            return
+        if mark_initial_auto:
+            self._initial_auto_en[topic_id] = translated_en
+        self._set_query_en_programmatically(target_topic, translated_en)
+
+    def _cleanup_translate_worker(self, worker: QueryTranslateWorker) -> None:
+        if worker in self._translate_workers:
+            self._translate_workers.remove(worker)
+        _DETACHED_WORKERS.discard(worker)
+        worker.deleteLater()
+
+    def done(self, result: int) -> None:
+        self._translate_timer.stop()
+        self._translate_seq += 1
+        for worker in list(self._translate_workers):
+            if worker.isRunning():
+                worker.setParent(None)
+                _DETACHED_WORKERS.add(worker)
+                try:
+                    worker.finished_en.disconnect()
+                except (RuntimeError, TypeError):
+                    pass
+                worker.finished.connect(lambda w=worker: _DETACHED_WORKERS.discard(w))
+        self._translate_workers.clear()
+        super().done(result)
+
+    def initial_auto_en_map(self) -> dict[str, str]:
+        return dict(self._initial_auto_en)
+
+    def _open_issn_picker(self) -> None:
+        picker = JournalIssnPickerDialog(self)
+        picker.setStyleSheet(self.styleSheet())
+        if picker.exec() != QDialog.DialogCode.Accepted:
+            return
+        picked = picker.selected_journal()
+        if not picked or not picked.get("issn"):
+            return
+        existing = parse_issns(self.topic_issns_edit.text())
+        if picked["issn"] not in existing:
+            existing.append(picked["issn"])
+        self.topic_issns_edit.setText(", ".join(existing))
+        if not self.src_crossref_cb.isChecked():
+            self.src_crossref_cb.setChecked(True)
+        cur_name = self.topic_name_edit.text().strip()
+        if not cur_name or cur_name.startswith("新方向"):
+            self.topic_name_edit.setText(picked["name"][:24])
+
+    def _open_top_journal_presets(self) -> None:
+        dlg = TopJournalPresetDialog(self)
+        dlg.setStyleSheet(self.styleSheet())
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        presets = dlg.selected_presets()
+        if not presets:
+            return
+
+        issns = parse_issns(self.topic_issns_edit.text())
+        rss_lines = [
+            line.strip()
+            for line in self.topic_rss_edit.toPlainText().splitlines()
+            if line.strip()
+        ]
+        added_issn = False
+        added_rss = False
+        for p in presets:
+            if p.mode == SOURCE_CROSSREF:
+                if p.value not in issns:
+                    issns.append(p.value)
+                    added_issn = True
+            elif p.mode == SOURCE_RSS:
+                if p.value not in rss_lines:
+                    rss_lines.append(p.value)
+                    added_rss = True
+
+        if added_issn:
+            self.topic_issns_edit.setText(", ".join(issns))
+            self.src_crossref_cb.setChecked(True)
+        if added_rss:
+            self.topic_rss_edit.setPlainText("\n".join(rss_lines))
+            self.src_rss_cb.setChecked(True)
+
+        cur_name = self.topic_name_edit.text().strip()
+        if (not cur_name or cur_name.startswith("新方向")) and len(presets) == 1:
+            self.topic_name_edit.setText(presets[0].title[:24])
+
+    def _sync_topic_from_form(self) -> None:
+        if self._loading_topic_form:
+            return
+        row = self.topic_list.currentRow()
+        if row < 0 or row >= len(self._topics):
+            return
+        topic = self._topics[row]
+        topic.name = self.topic_name_edit.text().strip() or "新研究方向"
+        topic.query = self.topic_query_edit.text().strip()
+        topic.query_en = self.topic_query_en_edit.text().strip()
+        topic.issns = parse_issns(self.topic_issns_edit.text())
+        topic.rss_urls = [
+            line.strip()
+            for line in self.topic_rss_edit.toPlainText().splitlines()
+            if line.strip().startswith(("http://", "https://"))
+        ]
+        # Auto-enable Crossref / RSS when user enters ISSNs or RSS links
+        if topic.issns and not self.src_crossref_cb.isChecked():
+            self.src_crossref_cb.blockSignals(True)
+            self.src_crossref_cb.setChecked(True)
+            self.src_crossref_cb.blockSignals(False)
+        if topic.rss_urls and not self.src_rss_cb.isChecked():
+            self.src_rss_cb.blockSignals(True)
+            self.src_rss_cb.setChecked(True)
+            self.src_rss_cb.blockSignals(False)
+
+        selected_sources: list[str] = []
+        for cb, code in (
+            (self.src_arxiv_cb, SOURCE_ARXIV),
+            (self.src_openalex_cb, SOURCE_OPENALEX),
+            (self.src_pubmed_cb, SOURCE_PUBMED),
+            (self.src_crossref_cb, SOURCE_CROSSREF),
+            (self.src_rss_cb, SOURCE_RSS),
+        ):
+            if cb.isChecked():
+                selected_sources.append(code)
+        topic.sources = selected_sources or list(KEYWORD_SOURCES)
+        topic.max_results = int(self.topic_max_spin.value())
+        topic.color = str(self.topic_color_combo.currentData() or TOPIC_PALETTE[0])
+        topic.enabled = self.topic_enabled_cb.isChecked()
+
+        item = self.topic_list.item(row)
+        if item is not None:
+            prefix = "● " if topic.enabled else "○ "
+            item.setText(f"{prefix}{topic.name}")
+
+    def _add_topic(self) -> None:
+        color = TOPIC_PALETTE[len(self._topics) % len(TOPIC_PALETTE)]
+        new_topic = TopicSubscription.create(
+            name=f"新方向 {len(self._topics) + 1}",
+            query="",
+            sources=list(KEYWORD_SOURCES),
+            max_results=10,
+            enabled=True,
+            color=color,
+        )
+        self._topics.append(new_topic)
+        self._refresh_topic_list(select_row=len(self._topics) - 1)
+        self.topic_name_edit.setFocus()
+        self.topic_name_edit.selectAll()
+
+    def _delete_topic(self) -> None:
+        row = self.topic_list.currentRow()
+        if row < 0 or row >= len(self._topics):
+            return
+        self._topics.pop(row)
+        next_row = min(row, len(self._topics) - 1)
+        self._refresh_topic_list(select_row=next_row)
+
+    def _move_topic(self, delta: int) -> None:
+        row = self.topic_list.currentRow()
+        target = row + delta
+        if row < 0 or target < 0 or target >= len(self._topics):
+            return
+        self._topics[row], self._topics[target] = self._topics[target], self._topics[row]
+        self._refresh_topic_list(select_row=target)
+
+    # ------------------------------------------------------------------ Tab 2
+    def _build_desktop_tab(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(10, 10, 10, 10)
+        layout.setSpacing(12)
+
+        form = QFormLayout()
+        form.setSpacing(10)
+
+        self.mode_combo = QComboBox()
+        self.mode_combo.addItem("贴壁底层（固定在桌面壁纸上层，不遮挡工作窗口）", DESKTOP_MODE_DESKTOP)
+        self.mode_combo.addItem("常规悬浮窗口（标准无边框桌面小组件）", DESKTOP_MODE_NORMAL)
+        self.mode_combo.addItem("始终置顶悬浮（浮在所有窗口最前方）", DESKTOP_MODE_TOP)
+        idx = self.mode_combo.findData(self._settings.desktop_mode)
+        self.mode_combo.setCurrentIndex(idx if idx >= 0 else 1)
+        form.addRow("桌面层级模式：", self.mode_combo)
+
+        opacity_row = QHBoxLayout()
+        self.opacity_slider = QSlider(Qt.Orientation.Horizontal)
+        self.opacity_slider.setRange(40, 100)
+        self.opacity_slider.setValue(int(round(self._settings.opacity * 100)))
+        self.opacity_val_lbl = QLabel(f"{self.opacity_slider.value()}%")
+        self.opacity_val_lbl.setMinimumWidth(38)
+        self.opacity_slider.valueChanged.connect(lambda v: self.opacity_val_lbl.setText(f"{v}%"))
+        opacity_row.addWidget(self.opacity_slider, 1)
+        opacity_row.addWidget(self.opacity_val_lbl)
+        form.addRow("窗口不透明度：", opacity_row)
+
+        self.theme_combo = QComboBox()
+        self.theme_combo.addItem("深色毛玻璃 (Dark Glass)", "dark")
+        self.theme_combo.addItem("浅色磨砂 (Light Frosted)", "light")
+        t_idx = self.theme_combo.findData(self._settings.theme)
+        self.theme_combo.setCurrentIndex(t_idx if t_idx >= 0 else 0)
+        form.addRow("主题外观：", self.theme_combo)
+
+        self.refresh_combo = QComboBox()
+        for label, mins in (
+            ("每 15 分钟", 15),
+            ("每 30 分钟", 30),
+            ("每 1 小时", 60),
+            ("每 3 小时", 180),
+            ("每 6 小时", 360),
+            ("每 12 小时", 720),
+            ("每天 (24 小时)", 1440),
+        ):
+            self.refresh_combo.addItem(label, mins)
+        r_idx = self.refresh_combo.findData(self._settings.refresh_interval_minutes)
+        self.refresh_combo.setCurrentIndex(r_idx if r_idx >= 0 else 2)
+        form.addRow("自动刷新频率：", self.refresh_combo)
+
+        self.lookback_combo = QComboBox()
+        for label, days in (
+            ("最近 30 天", 30),
+            ("最近 90 天", 90),
+            ("最近 180 天（半年）", 180),
+            ("最近 365 天（一年）", 365),
+        ):
+            self.lookback_combo.addItem(label, days)
+        l_idx = self.lookback_combo.findData(self._settings.lookback_days)
+        self.lookback_combo.setCurrentIndex(l_idx if l_idx >= 0 else 2)
+        form.addRow("最新文献范围：", self.lookback_combo)
+
+        layout.addLayout(form)
+
+        self.edge_snap_cb = QCheckBox("拖动到屏幕左/右/上边缘时自动吸附")
+        self.edge_snap_cb.setChecked(self._settings.edge_snap)
+        layout.addWidget(self.edge_snap_cb)
+
+        self.edge_hide_cb = QCheckBox("停靠屏幕边缘时，鼠标移出自动收起（悬停边缘滑出）")
+        self.edge_hide_cb.setChecked(self._settings.edge_auto_hide)
+        layout.addWidget(self.edge_hide_cb)
+
+        self.notify_cb = QCheckBox("后台刷新发现新文献时，在任务栏右下角弹出提醒")
+        self.notify_cb.setChecked(self._settings.notify_new_papers)
+        layout.addWidget(self.notify_cb)
+
+        self.autostart_cb = QCheckBox("Windows 开机自动启动（静默后台运行）")
+        self.autostart_cb.setChecked(self._settings.autostart)
+        layout.addWidget(self.autostart_cb)
+
+        self.bilingual_cb = QCheckBox("文献标题中英双语显示（免 Key 自动翻译并缓存到本地）")
+        self.bilingual_cb.setChecked(self._settings.bilingual_titles)
+        layout.addWidget(self.bilingual_cb)
+
+        es_form = QFormLayout()
+        es_form.setSpacing(6)
+        self.easyscholar_key_edit = QLineEdit(self._settings.easyscholar_key)
+        self.easyscholar_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.easyscholar_key_edit.setPlaceholderText("可选：留空则使用内置离线库（JCR 2025 IF/分区 + 2026 新锐分区）")
+        es_form.addRow("EasyScholar Key：", self.easyscholar_key_edit)
+        j_count = get_journal_metrics_service().count_journals()
+        es_hint = QLabel(f"当前内置离线期刊库已收录 {j_count:,} 本期刊（自动匹配 IF、JCR Q1-Q4、2026 新锐分区）。")
+        es_hint.setObjectName("MutedLabel")
+        es_form.addRow("", es_hint)
+
+        cache_row = QHBoxLayout()
+        cache_row.setSpacing(6)
+        self.data_dir_edit = QLineEdit(self._current_data_dir)
+        self.data_dir_edit.setReadOnly(True)
+        self.data_dir_edit.setToolTip(self._current_data_dir)
+        cache_row.addWidget(self.data_dir_edit, 1)
+
+        self.open_data_dir_btn = QPushButton("📂 打开目录")
+        self.open_data_dir_btn.setObjectName("SecondaryBtn")
+        self.open_data_dir_btn.clicked.connect(self._open_data_dir)
+        cache_row.addWidget(self.open_data_dir_btn)
+
+        self.change_data_dir_btn = QPushButton("📁 修改目录")
+        self.change_data_dir_btn.setObjectName("SecondaryBtn")
+        self.change_data_dir_btn.setEnabled(self._migrate_data_dir_fn is not None)
+        self.change_data_dir_btn.clicked.connect(self._change_data_dir)
+        cache_row.addWidget(self.change_data_dir_btn)
+        es_form.addRow("缓存目录：", cache_row)
+
+        cache_hint = QLabel("默认存放在程序目录下的 user_data（不占 C 盘），修改目录会自动迁移数据库。")
+        cache_hint.setObjectName("MutedLabel")
+        es_form.addRow("", cache_hint)
+        layout.addLayout(es_form)
+
+        layout.addStretch(1)
+
+        maint_row = QHBoxLayout()
+        export_btn = QPushButton("📤 导出收藏为 .bib (Zotero)")
+        export_btn.setObjectName("SecondaryBtn")
+        export_btn.clicked.connect(self.export_starred_bibtex_requested.emit)
+        maint_row.addWidget(export_btn)
+
+        clear_btn = QPushButton("🗑️ 清空未收藏文献缓存")
+        clear_btn.setObjectName("SecondaryBtn")
+        clear_btn.clicked.connect(self._confirm_clear_cache)
+        maint_row.addWidget(clear_btn)
+        maint_row.addStretch(1)
+        layout.addLayout(maint_row)
+        return page
+
+    def _open_data_dir(self) -> None:
+        target = Path(self._current_data_dir)
+        try:
+            target.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))
+
+    def _change_data_dir(self) -> None:
+        if self._migrate_data_dir_fn is None:
+            return
+        chosen = QFileDialog.getExistingDirectory(
+            self,
+            "选择新的缓存存放目录",
+            self._current_data_dir,
+        )
+        if not chosen:
+            return
+        chosen_path = Path(chosen).expanduser().resolve()
+        if chosen_path == Path(self._current_data_dir).resolve():
+            QMessageBox.information(self, "修改缓存目录", "所选目录与当前缓存目录相同，无需迁移。")
+            return
+
+        load_existing = False
+        existing_db = chosen_path / DB_FILENAME
+        if existing_db.exists():
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Icon.Question)
+            box.setWindowTitle("目标目录已存在缓存数据库")
+            box.setText(
+                f"所选目录中已存在 {DB_FILENAME}：\n{chosen_path}\n\n"
+                "请选择要将当前数据覆盖到该目录，还是直接加载该目录中已有的缓存数据："
+            )
+            btn_overwrite = box.addButton("迁移并覆盖", QMessageBox.ButtonRole.AcceptRole)
+            btn_load = box.addButton("直接加载已有缓存", QMessageBox.ButtonRole.ActionRole)
+            box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+            box.exec()
+            clicked = box.clickedButton()
+            if clicked == btn_overwrite:
+                load_existing = False
+            elif clicked == btn_load:
+                load_existing = True
+            else:
+                return
+
+        ok, msg = self._migrate_data_dir_fn(str(chosen_path), load_existing)
+        if ok:
+            self._current_data_dir = str(chosen_path)
+            self.data_dir_edit.setText(self._current_data_dir)
+            self.data_dir_edit.setToolTip(self._current_data_dir)
+            extra = (
+                "\n\n提示：已加载该目录原缓存，如需保留原目录中的订阅配置请点击「取消」关闭设置。"
+                if load_existing
+                else ""
+            )
+            QMessageBox.information(self, "缓存目录已更新", f"{msg}{extra}")
+        else:
+            QMessageBox.warning(self, "修改缓存目录失败", msg)
+
+    def _confirm_clear_cache(self) -> None:
+        ans = QMessageBox.question(
+            self,
+            "确认清理缓存",
+            "将删除本地所有未收藏的文献缓存（收藏文献和订阅规则会保留）。是否继续？",
+        )
+        if ans == QMessageBox.StandardButton.Yes:
+            self.clear_cache_requested.emit()
+
+    # ------------------------------------------------------------------ Tab 3
+    def _build_ai_tab(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(10, 10, 10, 10)
+        layout.setSpacing(10)
+
+        intro = QLabel(
+            "支持任何 OpenAI 兼容接口（DeepSeek、OpenAI、硅基流动、阿里云百炼、本地 Ollama 等），"
+            "仅在你点击「生成速读」时调用并缓存到本地 SQLite。"
+        )
+        intro.setObjectName("MutedLabel")
+        intro.setWordWrap(True)
+        layout.addWidget(intro)
+
+        form = QFormLayout()
+        form.setSpacing(10)
+
+        self.ai_preset_combo = QComboBox()
+        for preset_name in AI_PROVIDER_PRESETS:
+            self.ai_preset_combo.addItem(preset_name)
+        p_idx = self.ai_preset_combo.findText(self._settings.ai.provider_preset)
+        self.ai_preset_combo.setCurrentIndex(p_idx if p_idx >= 0 else 0)
+        self.ai_preset_combo.currentTextChanged.connect(self._on_ai_preset_changed)
+        form.addRow("服务商预设：", self.ai_preset_combo)
+
+        self.ai_base_url_edit = QLineEdit(self._settings.ai.base_url)
+        self.ai_base_url_edit.setPlaceholderText("https://api.deepseek.com/v1")
+        form.addRow("API Base URL：", self.ai_base_url_edit)
+
+        self.ai_model_edit = QLineEdit(self._settings.ai.model)
+        self.ai_model_edit.setPlaceholderText("deepseek-chat / gpt-4o-mini / qwen-plus")
+        form.addRow("模型名称：", self.ai_model_edit)
+
+        key_row = QHBoxLayout()
+        self.ai_key_edit = QLineEdit(self._settings.ai.api_key)
+        self.ai_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.ai_key_edit.setPlaceholderText("sk-...（本地 Ollama 可留空）")
+        key_row.addWidget(self.ai_key_edit, 1)
+
+        self.toggle_key_btn = QPushButton("显示")
+        self.toggle_key_btn.setObjectName("SecondaryBtn")
+        self.toggle_key_btn.setCheckable(True)
+        self.toggle_key_btn.toggled.connect(self._toggle_api_key_visibility)
+        key_row.addWidget(self.toggle_key_btn)
+        form.addRow("API Key：", key_row)
+
+        self.ai_prompt_edit = QPlainTextEdit(self._settings.ai.custom_prompt)
+        self.ai_prompt_edit.setPlaceholderText("可选：自定义系统提示词（留空则使用默认科研速读模板）")
+        self.ai_prompt_edit.setMaximumHeight(90)
+        form.addRow("自定义提示词：", self.ai_prompt_edit)
+
+        layout.addLayout(form)
+
+        test_row = QHBoxLayout()
+        self.ai_test_btn = QPushButton("🔌 测试 API 连接")
+        self.ai_test_btn.setObjectName("SecondaryBtn")
+        self.ai_test_btn.clicked.connect(self._run_ai_test)
+        test_row.addWidget(self.ai_test_btn)
+
+        self.ai_test_status = QLabel("")
+        self.ai_test_status.setObjectName("MutedLabel")
+        self.ai_test_status.setWordWrap(True)
+        test_row.addWidget(self.ai_test_status, 1)
+        layout.addLayout(test_row)
+
+        layout.addStretch(1)
+        return page
+
+    def _on_ai_preset_changed(self, preset_name: str) -> None:
+        preset = AI_PROVIDER_PRESETS.get(preset_name)
+        if not preset:
+            return
+        if preset["base_url"]:
+            self.ai_base_url_edit.setText(preset["base_url"])
+        if preset["model"]:
+            self.ai_model_edit.setText(preset["model"])
+
+    def _toggle_api_key_visibility(self, visible: bool) -> None:
+        self.ai_key_edit.setEchoMode(
+            QLineEdit.EchoMode.Normal if visible else QLineEdit.EchoMode.Password
+        )
+        self.toggle_key_btn.setText("隐藏" if visible else "显示")
+
+    def _collect_ai_settings(self) -> AISettings:
+        return AISettings(
+            provider_preset=self.ai_preset_combo.currentText(),
+            base_url=self.ai_base_url_edit.text().strip(),
+            api_key=self.ai_key_edit.text().strip(),
+            model=self.ai_model_edit.text().strip(),
+            temperature=self._settings.ai.temperature,
+            custom_prompt=self.ai_prompt_edit.toPlainText().strip(),
+        )
+
+    def _run_ai_test(self) -> None:
+        ai_cfg = self._collect_ai_settings()
+        self.ai_test_btn.setEnabled(False)
+        self.ai_test_status.setText("正在连接测试...")
+
+        self._test_worker = AITestWorker(ai_cfg, self)
+        self._test_worker.finished_ok.connect(self._on_ai_test_ok)
+        self._test_worker.finished_err.connect(self._on_ai_test_err)
+        self._test_worker.start()
+
+    def _on_ai_test_ok(self, reply: str) -> None:
+        self.ai_test_btn.setEnabled(True)
+        self.ai_test_status.setText(f"✓ 连接成功：{reply[:60]}")
+
+    def _on_ai_test_err(self, err: str) -> None:
+        self.ai_test_btn.setEnabled(True)
+        self.ai_test_status.setText(f"✕ 测试失败：{err[:120]}")
+
+    # ------------------------------------------------------------------ Save
+    def _on_save(self) -> None:
+        # Validate that every topic has at least a keyword, ISSN, or RSS URL
+        valid_topics: list[TopicSubscription] = []
+        for t in self._topics:
+            if not t.has_fetch_target():
+                QMessageBox.warning(
+                    self,
+                    "订阅内容为空",
+                    f"方向「{t.name}」至少需要填写检索关键词、期刊 ISSN 或 RSS 链接中的一项。",
+                )
+                self.tabs.setCurrentIndex(0)
+                return
+            if not t.sources:
+                t.sources = list(KEYWORD_SOURCES)
+            valid_topics.append(t)
+
+        self._topics = valid_topics
+        self._settings.desktop_mode = str(self.mode_combo.currentData() or DESKTOP_MODE_NORMAL)
+        self._settings.opacity = self.opacity_slider.value() / 100.0
+        self._settings.theme = str(self.theme_combo.currentData() or "dark")
+        self._settings.refresh_interval_minutes = int(self.refresh_combo.currentData() or 60)
+        self._settings.lookback_days = int(self.lookback_combo.currentData() or 180)
+        self._settings.edge_snap = self.edge_snap_cb.isChecked()
+        self._settings.edge_auto_hide = self.edge_hide_cb.isChecked()
+        self._settings.notify_new_papers = self.notify_cb.isChecked()
+        self._settings.autostart = self.autostart_cb.isChecked()
+        self._settings.bilingual_titles = self.bilingual_cb.isChecked()
+        self._settings.easyscholar_key = self.easyscholar_key_edit.text().strip()
+        self._settings.ai = self._collect_ai_settings()
+        self.accept()
+
+    def result_topics(self) -> list[TopicSubscription]:
+        return self._topics
+
+    def result_settings(self) -> AppSettings:
+        return self._settings

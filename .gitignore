@@ -1,0 +1,31 @@
+# Personal runtime data & caches (NEVER commit user DB or API keys!)
+user_data/
+data_dir.json
+paper_pulse.db
+*.db-wal
+*.db-shm
+*.db.migrating
+
+# Keep bundled offline journal metrics index
+!paper_pulse/data/journal_metrics.db
+
+# Python environments & caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+*.egg-info/
+
+# PyInstaller / Inno Setup build artifacts (publish installers via GitHub Releases)
+build/
+dist/
+*.spec
+/GoldenKitten.ico
+
+# Editors & OS metadata
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

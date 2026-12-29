@@ -1,0 +1,550 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+from paper_pulse.ai_service import build_summary_messages
+from paper_pulse.bibtex import paper_to_bibtex, papers_to_bibtex
+from paper_pulse.fetchers.aggregator import deduplicate_papers
+from paper_pulse.fetchers.arxiv import build_arxiv_query, parse_arxiv_feed
+from paper_pulse.fetchers.openalex import parse_openalex_response, reconstruct_abstract
+from paper_pulse.fetchers.pubmed import parse_pubmed_xml
+from paper_pulse.models import (
+    AISettings,
+    AppSettings,
+    Paper,
+    SOURCE_ARXIV,
+    SOURCE_OPENALEX,
+    SOURCE_PUBMED,
+    make_paper_id,
+)
+from paper_pulse.storage import PaperStorage
+
+SAMPLE_ARXIV_XML = """<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom" xmlns:arxiv="http://arxiv.org/schemas/atom">
+  <entry>
+    <id>http://arxiv.org/abs/2612.01234v2</id>
+    <published>2026-12-18T14:20:00Z</published>
+    <title>Foundation Models for Photoacoustic   Imaging</title>
+    <summary>We propose a unified model for photoacoustic and ultrasound reconstruction.</summary>
+    <author><name>Alice Zhang</name></author>
+    <author><name>Bob Li</name></author>
+    <arxiv:doi>10.1000/pa.2026.01</arxiv:doi>
+    <arxiv:primary_category term="cs.CV"/>
+    <link href="http://arxiv.org/pdf/2612.01234v2" title="pdf" type="application/pdf"/>
+  </entry>
+</feed>
+"""
+
+SAMPLE_PUBMED_XML = """<?xml version="1.0" encoding="UTF-8"?>
+<PubmedArticleSet>
+  <PubmedArticle>
+    <MedlineCitation>
+      <PMID>39991234</PMID>
+      <Article>
+        <Journal>
+          <ISSN IssnType="Electronic">1558-254X</ISSN>
+          <JournalIssue>
+            <PubDate><Year>2026</Year><Month>Dec</Month><Day>15</Day></PubDate>
+          </JournalIssue>
+          <Title>IEEE transactions on medical imaging</Title>
+          <ISOAbbreviation>IEEE Trans Med Imaging</ISOAbbreviation>
+        </Journal>
+        <ArticleTitle>Deep <i>In Vivo</i> Ultrasound Synthesis.</ArticleTitle>
+        <Abstract>
+          <AbstractText Label="BACKGROUND">Ultrasound imaging is widely used.</AbstractText>
+          <AbstractText Label="METHODS">A diffusion framework is trained.</AbstractText>
+        </Abstract>
+        <AuthorList>
+          <Author><LastName>Wang</LastName><ForeName>Wei</ForeName></Author>
+          <Author><LastName>Chen</LastName><ForeName>Lin</ForeName></Author>
+        </AuthorList>
+      </Article>
+    </MedlineCitation>
+    <PubmedData>
+      <ArticleIdList>
+        <ArticleId IdType="doi">10.1109/TMI.2026.99999</ArticleId>
+        <ArticleId IdType="pmc">PMC11998877</ArticleId>
+      </ArticleIdList>
+    </PubmedData>
+  </PubmedArticle>
+</PubmedArticleSet>
+"""
+
+
+def test_arxiv_query_and_parser() -> None:
+    assert build_arxiv_query("photoacoustic imaging") == "all:photoacoustic AND all:imaging"
+    assert build_arxiv_query('cat:cs.CV AND ti:"diffusion"') == 'cat:cs.CV AND ti:"diffusion"'
+
+    papers = parse_arxiv_feed(SAMPLE_ARXIV_XML, topic_id="t1")
+    assert len(papers) == 1
+    p = papers[0]
+    assert p.arxiv_id == "2612.01234"
+    assert p.doi == "10.1000/pa.2026.01"
+    assert p.published_date == "2026-12-18"
+    assert p.pdf_url == "https://arxiv.org/pdf/2612.01234v2"
+    assert p.topic_ids == ["t1"]
+
+
+def test_openalex_abstract_and_parser() -> None:
+    inv = {"Photoacoustic": [0], "imaging": [1], "enables": [2], "high": [3], "contrast.": [4]}
+    assert reconstruct_abstract(inv) == "Photoacoustic imaging enables high contrast."
+
+    payload = {
+        "results": [
+            {
+                "id": "https://openalex.org/W123",
+                "doi": "https://doi.org/10.1000/pa.2026.01",
+                "display_name": "Foundation Models for Photoacoustic Imaging",
+                "publication_date": "2026-12-19",
+                "cited_by_count": 42,
+                "authorships": [{"author": {"display_name": "Alice Zhang"}}],
+                "primary_location": {
+                    "landing_page_url": "https://example.org/paper",
+                    "source": {
+                        "display_name": "Medical Image Analysis",
+                        "issn_l": "1361-8415",
+                        "issn": ["1361-8415", "1361-8423"],
+                    },
+                },
+                "best_oa_location": {"pdf_url": "https://example.org/paper.pdf"},
+                "abstract_inverted_index": inv,
+            }
+        ]
+    }
+    papers = parse_openalex_response(payload, topic_id="t2")
+    assert len(papers) == 1
+    p = papers[0]
+    assert p.source == SOURCE_OPENALEX
+    assert p.citation_count == 42
+    assert p.venue == "Medical Image Analysis"
+    assert "1361-8415" in p.issn
+    assert p.pdf_url == "https://example.org/paper.pdf"
+
+
+def test_pubmed_xml_parser() -> None:
+    papers = parse_pubmed_xml(SAMPLE_PUBMED_XML, topic_id="t_med")
+    assert len(papers) == 1
+    p = papers[0]
+    assert p.source == SOURCE_PUBMED
+    assert p.pmid == "39991234"
+    assert p.title == "Deep In Vivo Ultrasound Synthesis"
+    assert "BACKGROUND: Ultrasound imaging is widely used." in p.abstract
+    assert "METHODS: A diffusion framework is trained." in p.abstract
+    assert p.published_date == "2026-12-15"
+    assert "1558-254X" in p.issn
+    assert p.pdf_url == "https://pmc.ncbi.nlm.nih.gov/articles/PMC11998877/"
+
+
+def test_deduplication_merges_cross_source_records() -> None:
+    p1 = parse_arxiv_feed(SAMPLE_ARXIV_XML, topic_id="t1")[0]
+    p2 = Paper(
+        paper_id=make_paper_id(doi="10.1000/pa.2026.01"),
+        title="Foundation Models for Photoacoustic Imaging",
+        authors=["Alice Zhang", "Bob Li", "Carol Wu"],
+        published_date="2026-12-19",
+        source=SOURCE_OPENALEX,
+        venue="Medical Image Analysis",
+        citation_count=27,
+        topic_ids=["t2"],
+    )
+    merged = deduplicate_papers([p1, p2])
+    assert len(merged) == 1
+    m = merged[0]
+    assert set(m.sources) == {SOURCE_ARXIV, SOURCE_OPENALEX}
+    assert set(m.topic_ids) == {"t1", "t2"}
+    assert m.citation_count == 27
+    assert m.venue == "Medical Image Analysis"
+    assert m.pdf_url.startswith("https://arxiv.org/pdf/")
+
+
+def test_bibtex_generation_and_dedup_keys() -> None:
+    p1 = parse_arxiv_feed(SAMPLE_ARXIV_XML)[0]
+    bib = paper_to_bibtex(p1)
+    assert "@misc{zhang2026foundation," in bib
+    assert "eprint" in bib
+    assert "10.1000/pa.2026.01" in bib
+
+    multi = papers_to_bibtex([p1, p1])
+    assert "@misc{zhang2026foundation," in multi
+    assert "@misc{zhang2026foundationa," in multi
+
+
+def test_storage_persistence_and_user_state(tmp_path: Path) -> None:
+    db_file = tmp_path / "test.db"
+    store = PaperStorage(db_file)
+    try:
+        topics = store.load_topics()
+        assert len(topics) >= 2
+
+        p1 = parse_arxiv_feed(SAMPLE_ARXIV_XML, topic_id=topics[0].topic_id)[0]
+        p2 = parse_pubmed_xml(SAMPLE_PUBMED_XML, topic_id=topics[1].topic_id)[0]
+        new_count, total = store.upsert_papers([p1, p2])
+        assert new_count == 2
+        assert total == 2
+
+        store.set_starred(p1.paper_id, True)
+        store.set_read(p1.paper_id, True)
+        store.save_ai_summary(p1.paper_id, "### 中文标题\n光声成像基础模型")
+
+        # Re-upserting must preserve starred, read, and cached AI summary!
+        new_count2, _ = store.upsert_papers([p1])
+        assert new_count2 == 0
+        reloaded = store.get_paper(p1.paper_id)
+        assert reloaded is not None
+        assert reloaded.is_starred is True
+        assert reloaded.is_read is True
+        assert "光声成像基础模型" in reloaded.ai_summary
+
+        assert len(store.list_papers(starred_only=True)) == 1
+        assert len(store.list_papers(unread_only=True)) == 1
+        assert len(store.list_papers(source=SOURCE_PUBMED)) == 1
+
+        cfg = AppSettings(theme="light", opacity=0.85, refresh_interval_minutes=30)
+        store.save_settings(cfg)
+        loaded_cfg = store.load_settings()
+        assert loaded_cfg.theme == "light"
+        assert loaded_cfg.opacity == 0.85
+        assert loaded_cfg.refresh_interval_minutes == 30
+    finally:
+        store.close()
+
+
+def test_ai_settings_and_prompt() -> None:
+    ollama = AISettings(base_url="http://localhost:11434/v1", model="qwen2.5:7b", api_key="")
+    assert ollama.is_configured() is True
+
+    deepseek_empty = AISettings(base_url="https://api.deepseek.com/v1", model="deepseek-chat", api_key="")
+    assert deepseek_empty.is_configured() is False
+
+    p = parse_arxiv_feed(SAMPLE_ARXIV_XML)[0]
+    msgs = build_summary_messages(p, ollama)
+    assert len(msgs) == 2
+    assert "Foundation Models for Photoacoustic Imaging" in msgs[1]["content"]
+
+
+def test_journal_metrics_offline_lookup_and_badges() -> None:
+    from paper_pulse.journal_metrics import JournalMetricsService
+    from paper_pulse.translator import extract_zh_title_from_summary, has_chinese
+    from paper_pulse.ui.theme import build_journal_badge_specs
+
+    svc = JournalMetricsService()
+    assert svc.count_journals() > 15000
+
+    # Match by ISSN (IEEE Transactions on Medical Imaging)
+    tmi = svc.lookup("IEEE Trans Med Imaging", "1558-254X")
+    assert tmi.impact_factor != ""
+    assert tmi.jcr_quartile == "Q1"
+    assert tmi.xr_rank != ""
+
+    # Match by journal name (Medical Image Analysis)
+    mia = svc.lookup("Medical Image Analysis")
+    assert mia.impact_factor != ""
+    assert mia.jcr_quartile == "Q1"
+    assert mia.xr_rank != ""
+
+    # Pure arXiv preprint must NOT get fake journal metrics
+    preprint = svc.lookup("arXiv:cs.CV")
+    assert not preprint.has_any()
+
+    p = parse_pubmed_xml(SAMPLE_PUBMED_XML)[0]
+    assert svc.enrich_paper(p) is True
+    specs = build_journal_badge_specs(p)
+    labels = [s[0] for s in specs]
+    assert any(l.startswith("IF ") for l in labels)
+    assert any(l.startswith("JCR Q") for l in labels)
+    assert any(l.startswith("新锐") for l in labels)
+
+    assert has_chinese("光声成像") is True
+    assert has_chinese("Photoacoustic Imaging") is False
+    assert (
+        extract_zh_title_from_summary("### 中文标题\n光声成像基础模型\n\n### 一句话总结")
+        == "光声成像基础模型"
+    )
+    svc.close()
+
+
+def test_storage_bilingual_search_and_enrichment(tmp_path: Path) -> None:
+    store = PaperStorage(tmp_path / "bilingual.db")
+    try:
+        p = parse_pubmed_xml(SAMPLE_PUBMED_XML)[0]
+        store.upsert_papers([p])
+        store.update_enrichment(
+            p.paper_id,
+            title_zh="深度体内超声合成方法",
+            impact_factor="9.1",
+            jcr_quartile="Q1",
+            xr_rank="1区",
+            xr_category="工程技术",
+        )
+        found = store.list_papers(search_text="超声合成")
+        assert len(found) == 1
+        assert found[0].title_zh == "深度体内超声合成方法"
+        assert found[0].impact_factor == "9.1"
+        assert found[0].jcr_quartile == "Q1"
+        assert found[0].xr_rank == "1区"
+    finally:
+        store.close()
+
+
+def test_crossref_and_rss_parsers_and_topic_storage(tmp_path: Path) -> None:
+    from paper_pulse.fetchers.crossref import parse_crossref_items
+    from paper_pulse.fetchers.rss import parse_rss_feed
+    from paper_pulse.journal_metrics import JournalMetricsService
+    from paper_pulse.models import SOURCE_CROSSREF, SOURCE_RSS, TopicSubscription
+
+    # 1. Crossref parser
+    cr_items = [
+        {
+            "DOI": "10.1109/TMI.2026.123456",
+            "title": ["<i>Fast</i> Photoacoustic Reconstruction"],
+            "abstract": "<jats:p>We present a real-time solver.</jats:p>",
+            "author": [{"given": "Wei", "family": "Zhang"}],
+            "container-title": ["IEEE Transactions on Medical Imaging"],
+            "ISSN": ["0278-0062", "1558-254X"],
+            "published-online": {"date-parts": [[2026, 12, 20]]},
+            "is-referenced-by-count": 11,
+            "URL": "https://doi.org/10.1109/TMI.2026.123456",
+            "link": [{"URL": "https://example.org/tmi.pdf", "content-type": "application/pdf"}],
+        }
+    ]
+    cr_papers = parse_crossref_items(cr_items, topic_id="t_cr")
+    assert len(cr_papers) == 1
+    assert cr_papers[0].source == SOURCE_CROSSREF
+    assert cr_papers[0].title == "Fast Photoacoustic Reconstruction"
+    assert cr_papers[0].abstract == "We present a real-time solver."
+    assert cr_papers[0].published_date == "2026-12-20"
+    assert "0278-0062" in cr_papers[0].issn
+    assert cr_papers[0].pdf_url == "https://example.org/tmi.pdf"
+
+    # 2. Nature RDF / RSS 1.0 parser
+    nature_rdf = """<?xml version="1.0" encoding="UTF-8"?>
+    <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+             xmlns:prism="http://prismstandard.org/namespaces/basic/2.0/"
+             xmlns:dc="http://purl.org/dc/elements/1.1/">
+      <channel><title>Nature</title></channel>
+      <item rdf:about="https://www.nature.com/articles/s41586-026-00001-x">
+        <title>Quantum Ultrasound Sensing</title>
+        <link>https://www.nature.com/articles/s41586-026-00001-x</link>
+        <description>&lt;p&gt;Breakthrough sensing method.&lt;/p&gt;</description>
+        <dc:creator>Jane Doe</dc:creator>
+        <dc:date>2026-12-21</dc:date>
+        <prism:publicationName>Nature</prism:publicationName>
+        <prism:issn>0028-0836</prism:issn>
+        <prism:doi>10.1038/s41586-026-00001-x</prism:doi>
+      </item>
+    </rdf:RDF>
+    """
+    rdf_papers = parse_rss_feed(nature_rdf, feed_url="https://www.nature.com/nature.rss", topic_id="t_rss")
+    assert len(rdf_papers) == 1
+    assert rdf_papers[0].source == SOURCE_RSS
+    assert rdf_papers[0].venue == "Nature"
+    assert rdf_papers[0].doi == "10.1038/s41586-026-00001-x"
+    assert rdf_papers[0].issn == "0028-0836"
+    assert rdf_papers[0].published_date == "2026-12-21"
+
+    # 3. Springer RSS 2.0 + Atom 1.0 parsers
+    rss2 = """<rss version="2.0"><channel><title>Latest Results</title>
+      <item><title>AI Safety Map</title>
+      <link>https://link.springer.com/article/10.1007/s10462-026-00001-1</link>
+      <pubDate>Tue, 22 Dec 2026 08:00:00 GMT</pubDate>
+      <description>Cartographic synthesis.</description></item></channel></rss>"""
+    r2 = parse_rss_feed(
+        rss2,
+        feed_url="https://link.springer.com/search.rss?channel-name=Artificial+Intelligence+Review",
+    )
+    assert len(r2) == 1
+    assert r2[0].venue == "Artificial Intelligence Review"
+    assert r2[0].doi == "10.1007/s10462-026-00001-1"
+    assert r2[0].published_date == "2026-12-22"
+
+    atom = """<feed xmlns="http://www.w3.org/2005/Atom"><title>IEEE Transactions on Medical Imaging - Recent Articles</title>
+      <entry><title>Atom Paper</title><updated>2026-12-19T00:00:00Z</updated>
+      <link rel="alternate" href="https://ieeexplore.ieee.org/document/999"/>
+      <link type="application/pdf" href="https://ieeexplore.ieee.org/stamp/999.pdf"/>
+      <summary>Atom summary.</summary></entry></feed>"""
+    a1 = parse_rss_feed(atom)
+    assert len(a1) == 1
+    assert a1[0].venue == "IEEE Transactions on Medical Imaging"
+    assert a1[0].pdf_url.endswith("999.pdf")
+
+    # 4. Offline journal search (full name + acronyms + ISO abbreviations) + SQLite topic persistence
+    svc = JournalMetricsService()
+    hits = svc.search_journals("Medical Image Analysis", limit=5)
+    assert any("1361-8415" in h["issn"] for h in hits)
+    for abbr, expected_issn in (
+        ("TMI", "0278-0062"),
+        ("IEEE TMI", "0278-0062"),
+        ("IEEE Trans Med Imaging", "0278-0062"),
+        ("MedIA", "1361-8415"),
+        ("JBO", "1083-3668"),
+        ("BOE", "2156-7085"),
+        ("Nat Biomed Eng", "2157-846X"),
+        ("Opt Lett", "0146-9592"),
+        ("Phys Med Biol", "0031-9155"),
+        ("TPAMI", "0162-8828"),
+    ):
+        res = svc.search_journals(abbr, limit=3)
+        assert res, f"No results for {abbr}"
+        top_issns = {r["issn_p"] for r in res[:2]} | {r["issn_e"] for r in res[:2]}
+        assert expected_issn in top_issns, f"{abbr} -> {res[:2]}"
+    svc.close()
+
+    store = PaperStorage(tmp_path / "topics_ext.db")
+    try:
+        t = TopicSubscription.create(
+            name="顶刊追更",
+            query="",
+            sources=[SOURCE_CROSSREF, SOURCE_RSS],
+            issns=["0278-0062", "1361-8415"],
+            rss_urls=["https://www.nature.com/nature.rss"],
+        )
+        assert t.has_fetch_target() is True
+        store.save_topics([t])
+        loaded = store.load_topics()
+        assert len(loaded) == 1
+        assert loaded[0].issns == ["0278-0062", "1361-8415"]
+        assert loaded[0].rss_urls == ["https://www.nature.com/nature.rss"]
+    finally:
+        store.close()
+
+
+def test_split_query_terms_and_chinese_expansion() -> None:
+    from paper_pulse.translator import split_query_terms
+
+    assert split_query_terms("深度学习、三级淋巴结构、多重免疫组织化学") == [
+        "深度学习",
+        "三级淋巴结构",
+        "多重免疫组织化学",
+    ]
+    assert split_query_terms('deep learning pathology, "tertiary lymphoid, structures"; mIHC') == [
+        "deep learning pathology",
+        '"tertiary lymphoid, structures"',
+        "mIHC",
+    ]
+
+
+def test_portable_data_dir_legacy_migration_and_hot_migrate(tmp_path: Path, monkeypatch) -> None:
+    import paper_pulse.storage as storage_mod
+    from paper_pulse.models import TopicSubscription
+
+    app_dir = tmp_path / "app"
+    app_dir.mkdir()
+    legacy_db = tmp_path / "legacy_appdata" / "PaperPulse" / storage_mod.DB_FILENAME
+    monkeypatch.delenv("PAPERPULSE_DATA_DIR", raising=False)
+    monkeypatch.setattr(storage_mod, "get_app_dir", lambda: app_dir)
+    monkeypatch.setattr(storage_mod, "legacy_localappdata_db_path", lambda: legacy_db)
+
+    # Seed legacy C-drive DB
+    old_store = PaperStorage(legacy_db)
+    try:
+        custom_topic = TopicSubscription.create(name="旧盘订阅", query="photoacoustic")
+        old_store.save_topics([custom_topic])
+        p1 = parse_arxiv_feed(SAMPLE_ARXIV_XML, topic_id=custom_topic.topic_id)[0]
+        old_store.upsert_papers([p1])
+        old_store.set_starred(p1.paper_id, True)
+        old_store.save_settings(AppSettings(theme="light", opacity=0.82))
+    finally:
+        old_store.close()
+
+    # Default portable dir sits under app_dir/user_data and auto-migrates legacy DB
+    assert storage_mod.default_data_dir().resolve() == (app_dir / "user_data").resolve()
+    store = PaperStorage()
+    try:
+        assert store.db_path.resolve() == (app_dir / "user_data" / storage_mod.DB_FILENAME).resolve()
+        assert [t.name for t in store.load_topics()] == ["旧盘订阅"]
+        assert store.load_settings().theme == "light"
+        starred = store.list_papers(starred_only=True)
+        assert len(starred) == 1
+
+        # Same-dir migration is rejected cleanly
+        same_ok, _ = store.migrate_to_dir(app_dir / "user_data")
+        assert same_ok is False
+
+        # Hot migrate to custom folder on another path
+        custom_dir = tmp_path / "D_drive_cache"
+        ok, _ = store.migrate_to_dir(custom_dir)
+        assert ok is True
+        assert store.db_path.resolve() == (custom_dir / storage_mod.DB_FILENAME).resolve()
+        assert storage_mod.data_dir_config_path().exists()
+        assert storage_mod.default_data_dir().resolve() == custom_dir.resolve()
+        assert not (app_dir / "user_data" / storage_mod.DB_FILENAME).exists()
+        assert len(store.list_papers(starred_only=True)) == 1
+        store.set_read(starred[0].paper_id, True)
+        assert store.get_paper(starred[0].paper_id).is_read is True
+
+        # Migrate back to portable default removes data_dir.json
+        ok_back, _ = store.migrate_to_dir(app_dir / "user_data")
+        assert ok_back is True
+        assert not storage_mod.data_dir_config_path().exists()
+        assert storage_mod.default_data_dir().resolve() == (app_dir / "user_data").resolve()
+
+        # Switch to a directory with an existing DB (load_existing=True)
+        existing_dir = tmp_path / "existing_cache"
+        other_store = PaperStorage(existing_dir / storage_mod.DB_FILENAME)
+        try:
+            other_store.save_settings(AppSettings(opacity=0.66))
+        finally:
+            other_store.close()
+
+        ok_load, _ = store.migrate_to_dir(existing_dir, load_existing=True)
+        assert ok_load is True
+        assert store.load_settings().opacity == 0.66
+
+        # Env var overrides data_dir.json
+        env_dir = tmp_path / "env_cache"
+        monkeypatch.setenv("PAPERPULSE_DATA_DIR", str(env_dir))
+        assert storage_mod.default_data_dir().resolve() == env_dir.resolve()
+    finally:
+        store.close()
+
+
+def test_editable_english_query_translation_storage_and_fetch(tmp_path: Path, monkeypatch) -> None:
+    import paper_pulse.fetchers.aggregator as agg_mod
+    from paper_pulse.models import SOURCE_OPENALEX, TopicSubscription
+    from paper_pulse.translator import try_expand_search_queries_offline
+
+    # 1. Offline glossary resolves single, mixed, and space-AND compound terms
+    terms, ok = try_expand_search_queries_offline("三级淋巴结构、多重免疫组织化学")
+    assert ok is True
+    assert terms == ["tertiary lymphoid structures", "multiplex immunohistochemistry"]
+
+    compound, ok2 = try_expand_search_queries_offline("三级淋巴结构 肿瘤微环境、mIHC")
+    assert ok2 is True
+    assert compound == ["tertiary lymphoid structures tumor microenvironment", "mIHC"]
+
+    # 2. TopicSubscription.query_en persists across SQLite save/load
+    store = PaperStorage(tmp_path / "query_en.db")
+    try:
+        topic = TopicSubscription.create(
+            name="免疫微环境",
+            query="三级淋巴结构、多重免疫组织化学",
+            query_en="tertiary lymphoid structures, TLS, multiplex immunohistochemistry, mIHC",
+            sources=[SOURCE_OPENALEX],
+        )
+        store.save_topics([topic])
+        loaded = store.load_topics()
+        assert len(loaded) == 1
+        assert loaded[0].query == "三级淋巴结构、多重免疫组织化学"
+        assert (
+            loaded[0].query_en
+            == "tertiary lymphoid structures, TLS, multiplex immunohistochemistry, mIHC"
+        )
+    finally:
+        store.close()
+
+    # 3. fetch_topics dispatches user-edited query_en instead of raw Chinese query
+    dispatched: list[str] = []
+
+    class _DummyFetcher:
+        def fetch(self, query: str, **_kwargs):
+            dispatched.append(query)
+            return []
+
+    monkeypatch.setitem(agg_mod.FETCHER_REGISTRY, SOURCE_OPENALEX, _DummyFetcher())
+    agg_mod.fetch_topics([loaded[0]], lookback_days=90)
+    assert set(dispatched) == {
+        "tertiary lymphoid structures",
+        "TLS",
+        "multiplex immunohistochemistry",
+        "mIHC",
+    }
