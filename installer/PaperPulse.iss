@@ -3,7 +3,7 @@
 
 #define MyAppName "PaperPulse"
 #ifndef MyAppVersion
-  #define MyAppVersion "1.0.2"
+  #define MyAppVersion "1.0.3"
 #endif
 #define MyAppPublisher "PaperPulse"
 #define MyAppExeName "PaperPulse.exe"
@@ -100,9 +100,11 @@ Name: "{app}\user_data"
 [Files]
 Source: "..\dist\PaperPulse\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "..\docs\*.txt"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\docs\PaperPulse使用说明书.html"; DestDir: "{app}\docs"; DestName: "PaperPulse-Manual-CN.html"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\{#MyAppName}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"
+Name: "{autoprograms}\{#MyAppName}\使用说明书"; Filename: "{app}\docs\PaperPulse-Manual-CN.html"
 Name: "{autoprograms}\{#MyAppName}\{cm:UninstallGuide}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; Tasks: desktopicon
 

@@ -98,6 +98,12 @@ class MainWidgetUIMixin:
         self.settings_btn.setToolTip("设置、方向订阅与 AI 配置")
         row.addWidget(self.settings_btn)
 
+        self.help_btn = QPushButton("帮助")
+        self.help_btn.setObjectName("IconBtn")
+        self.help_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.help_btn.setToolTip("帮助：使用说明书、检查更新、作者信息")
+        row.addWidget(self.help_btn)
+
         self.hide_btn = QPushButton("—")
         self.hide_btn.setObjectName("IconBtn")
         self.hide_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)

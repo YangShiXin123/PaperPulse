@@ -376,6 +376,28 @@ def build_stylesheet(theme: str = "dark") -> str:
         font-size: 12px;
     }}
 
+    QMenu {{
+        background-color: {p["dialog_bg"]};
+        color: {p["text"]};
+        border: 1px solid {p["shell_border"]};
+        border-radius: 10px;
+        padding: 5px;
+        font-size: 12.5px;
+    }}
+    QMenu::item {{
+        padding: 7px 16px;
+        border-radius: 6px;
+    }}
+    QMenu::item:selected {{
+        background-color: {p["accent"]};
+        color: #FFFFFF;
+    }}
+    QMenu::separator {{
+        height: 1px;
+        background-color: {p["divider"]};
+        margin: 4px 8px;
+    }}
+
     QScrollArea {{
         background: transparent;
         border: none;

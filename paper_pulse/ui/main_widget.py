@@ -5,9 +5,9 @@ from pathlib import Path
 
 from PySide6.QtCore import QEvent, QPoint, QRect, Qt, QTimer, QUrl
 from PySide6.QtGui import QCloseEvent, QDesktopServices, QGuiApplication, QMouseEvent, QResizeEvent
-from PySide6.QtWidgets import QApplication, QFileDialog, QLabel, QMessageBox, QPushButton, QSizePolicy, QWidget
+from PySide6.QtWidgets import QApplication, QFileDialog, QLabel, QMenu, QMessageBox, QPushButton, QSizePolicy, QWidget
 
-from .. import RELEASES_PAGE_URL, __version__
+from .. import ISSUES_URL, ONLINE_MANUAL_URL, RELEASES_PAGE_URL, __version__
 from ..bibtex import paper_to_bibtex, papers_to_bibtex
 from ..journal_metrics import normalize_issn
 from ..models import (
@@ -21,7 +21,7 @@ from ..models import (
     TOPIC_PALETTE,
     TopicSubscription,
 )
-from ..storage import PaperStorage
+from ..storage import PaperStorage, get_app_dir
 from ..translator import has_chinese, try_expand_search_queries_offline
 from ..updater import ReleaseInfo
 from ..win_desktop import (
@@ -30,6 +30,7 @@ from ..win_desktop import (
     send_window_to_bottom,
     set_autostart,
 )
+from .about_dialog import AboutDialog
 from .detail_panel import PaperDetailWindow
 from .main_widget_ui import MainWidgetUIMixin
 from .paper_card import PaperCard
@@ -80,7 +81,7 @@ class PaperPulseWidget(MainWidgetUIMixin, QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
         self.setMouseTracking(True)
-        self.setMinimumSize(415, 480)
+        self.setMinimumSize(435, 480)
 
         self._build_ui()
         self.shell.setMouseTracking(True)
@@ -111,6 +112,7 @@ class PaperPulseWidget(MainWidgetUIMixin, QWidget):
         self.autohide_btn.toggled.connect(self._toggle_edge_auto_hide)
         self.refresh_btn.clicked.connect(self.trigger_sync)
         self.settings_btn.clicked.connect(lambda: self.open_settings(0))
+        self.help_btn.clicked.connect(self._show_help_menu)
         self.add_topic_btn.clicked.connect(lambda: self.open_settings(0))
         self.hide_btn.clicked.connect(self.hide_to_tray)
 
@@ -750,6 +752,55 @@ class PaperPulseWidget(MainWidgetUIMixin, QWidget):
     def _ignore_update_version(self, version: str) -> None:
         self.storage.set_meta("ignored_update_version", version)
         self.update_banner.setVisible(False)
+
+    # ------------------------------------------------------------------ Help & About
+    def _show_help_menu(self) -> None:
+        self._dialog_open = True
+        self.dock.expand()
+        menu = QMenu(self)
+        menu.setStyleSheet(build_stylesheet(self.settings.theme))
+
+        act_manual = menu.addAction("📖 使用说明书（图文版）")
+        act_manual.triggered.connect(self.open_user_manual)
+
+        act_update = menu.addAction(f"⬆️ 检查更新...（当前 v{__version__}）")
+        act_update.triggered.connect(lambda: self.check_for_updates(silent=False))
+
+        menu.addSeparator()
+
+        act_issue = menu.addAction("🐛 反馈问题 / 提建议")
+        act_issue.triggered.connect(lambda: QDesktopServices.openUrl(QUrl(ISSUES_URL)))
+
+        act_about = menu.addAction("ℹ️ 作者信息与关于 PaperPulse")
+        act_about.triggered.connect(self.open_about_dialog)
+
+        pos = self.help_btn.mapToGlobal(QPoint(0, self.help_btn.height() + 4))
+        menu.exec(pos)
+        self._dialog_open = False
+
+    def open_user_manual(self) -> None:
+        app_dir = get_app_dir()
+        for candidate in (
+            app_dir / "docs" / "PaperPulse-Manual-CN.html",
+            app_dir / "docs" / "PaperPulse使用说明书.html",
+            app_dir / "PaperPulse-Manual-CN.html",
+        ):
+            if candidate.exists():
+                QDesktopServices.openUrl(QUrl.fromLocalFile(str(candidate)))
+                self.status_lbl.setText("✓ 已在浏览器打开离线图文使用说明书")
+                return
+        QDesktopServices.openUrl(QUrl(ONLINE_MANUAL_URL))
+        self.status_lbl.setText("✓ 已在浏览器打开在线使用说明书")
+
+    def open_about_dialog(self) -> None:
+        self._dialog_open = True
+        self.dock.expand()
+        dlg = AboutDialog(self)
+        dlg.setStyleSheet(build_stylesheet(self.settings.theme))
+        dlg.open_manual_requested.connect(self.open_user_manual)
+        dlg.check_update_requested.connect(lambda: self.check_for_updates(silent=False))
+        dlg.exec()
+        self._dialog_open = False
 
     # ------------------------------------------------------------------ Window & Native Events
     def toggle_visibility(self) -> None:
