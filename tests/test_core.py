@@ -663,3 +663,119 @@ def test_relevance_filter_removes_mpi_false_positives() -> None:
         "magnetic particle imaging",
     )
     assert [p.paper_id for p in filtered] == ["doi:10.1/good1", "doi:10.1/good2"]
+
+
+def test_fallback_http_client_if_sort_top_journal_exclude_and_abstract_zh(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import httpx
+    import paper_pulse.fetchers.base as base_mod
+    from paper_pulse.fetchers.aggregator import filter_excluded_papers
+    from paper_pulse.models import TopicSubscription
+
+    # 1. FallbackHttpClient seamlessly switches to direct when proxy times out
+    monkeypatch.setattr(base_mod, "_has_system_proxy", lambda: True)
+    calls: list[bool] = []
+
+    class _FakeResp:
+        status_code = 200
+
+    class _FakeClient:
+        def __init__(self, trust_env: bool) -> None:
+            self.trust_env = trust_env
+
+        def get(self, url: str, **_kw):
+            calls.append(self.trust_env)
+            if self.trust_env:
+                raise httpx.ConnectTimeout("proxy timeout")
+            return _FakeResp()
+
+        def close(self) -> None:
+            pass
+
+    fc = base_mod.FallbackHttpClient(timeout=10.0)
+    monkeypatch.setattr(fc, "_get_client", lambda *, trust_env: _FakeClient(trust_env))
+    resp = fc.get("https://example.org")
+    assert resp.status_code == 200
+    assert calls == [True, False]
+    # Second request sticks to direct without wasting time on dead proxy
+    fc.get("https://example.org/2")
+    assert calls == [True, False, False]
+
+    # 2. Numeric IF sorting, Top-Journal filter, exclude_terms & abstract_zh persistence
+    store = PaperStorage(tmp_path / "v110.db")
+    try:
+        t = TopicSubscription.create(
+            name="MPI",
+            query="磁粒子成像",
+            exclude_terms="parallel, message passing, encryption",
+        )
+        store.save_topics([t])
+        assert store.load_topics()[0].exclude_terms == "parallel, message passing, encryption"
+
+        p_high = Paper(
+            paper_id="doi:10.1/if26",
+            title="Nature BME Paper",
+            abstract="Magnetic particle imaging advances.",
+            published_date="2026-12-01",
+            impact_factor="26.6",
+            jcr_quartile="Q1",
+            xr_rank="1区",
+        )
+        p_mid = Paper(
+            paper_id="doi:10.1/if9",
+            title="TMI Paper",
+            published_date="2026-12-20",
+            impact_factor="9.8",
+            jcr_quartile="Q1",
+            xr_rank="1区",
+        )
+        p_low = Paper(
+            paper_id="doi:10.1/if3",
+            title="Q2 Journal Paper",
+            published_date="2026-12-25",
+            impact_factor="3.2",
+            jcr_quartile="Q2",
+            xr_rank="3区",
+        )
+        p_pre = Paper(
+            paper_id="arxiv:2612.99999",
+            title="Preprint Paper",
+            published_date="2026-12-28",
+        )
+        store.upsert_papers([p_low, p_pre, p_mid, p_high])
+
+        by_if = store.list_papers(sort_by="impact_factor")
+        assert [p.paper_id for p in by_if] == [
+            "doi:10.1/if26",
+            "doi:10.1/if9",
+            "doi:10.1/if3",
+            "arxiv:2612.99999",
+        ]
+
+        top_only = store.list_papers(top_journal_only=True, sort_by="impact_factor")
+        assert [p.paper_id for p in top_only] == ["doi:10.1/if26", "doi:10.1/if9"]
+
+        store.save_abstract_zh("doi:10.1/if26", "磁粒子成像最新进展。")
+        # Re-upsert preserves cached abstract_zh
+        store.upsert_papers([p_high])
+        reloaded = store.get_paper("doi:10.1/if26")
+        assert reloaded is not None and reloaded.abstract_zh == "磁粒子成像最新进展。"
+        assert len(store.list_papers(search_text="最新进展")) == 1
+    finally:
+        store.close()
+
+    # 3. Exclusion filter strips out homonym noise
+    good_mpi = Paper(paper_id="doi:1/1", title="Magnetic Particle Imaging of Lymph Nodes")
+    bad_mpi = Paper(
+        paper_id="doi:1/2",
+        title="Scaling MPI Communication on GPU Clusters",
+        abstract="Message Passing Interface optimization for parallel HPC workloads.",
+    )
+    bad_tls = Paper(
+        paper_id="doi:1/3",
+        title="Fast TLS 1.3 Handshake Protocol",
+        abstract="Low-latency encryption for web servers.",
+    )
+    kept = filter_excluded_papers([good_mpi, bad_mpi, bad_tls], ["parallel", "message passing", "encryption"])
+    assert [p.paper_id for p in kept] == ["doi:1/1"]

@@ -140,6 +140,7 @@ class Paper:
     title_zh: str = ""
     authors: list[str] = field(default_factory=list)
     abstract: str = ""
+    abstract_zh: str = ""
     published_date: str = ""
     source: str = SOURCE_ARXIV
     sources: list[str] = field(default_factory=list)
@@ -167,6 +168,7 @@ class Paper:
         self.title = clean_whitespace(self.title)
         self.title_zh = clean_whitespace(self.title_zh)
         self.abstract = clean_whitespace(self.abstract)
+        self.abstract_zh = clean_whitespace(self.abstract_zh)
         self.doi = normalize_doi(self.doi)
         self.arxiv_id = normalize_arxiv_id(self.arxiv_id)
         self.pmid = clean_whitespace(self.pmid)
@@ -229,6 +231,8 @@ class Paper:
             self.venue = other.venue
         if not self.title_zh and other.title_zh:
             self.title_zh = other.title_zh
+        if not self.abstract_zh and other.abstract_zh:
+            self.abstract_zh = other.abstract_zh
         if not self.issn and other.issn:
             self.issn = other.issn
         if not self.impact_factor and other.impact_factor:
@@ -251,6 +255,7 @@ class TopicSubscription:
     name: str
     query: str
     query_en: str = ""
+    exclude_terms: str = ""
     sources: list[str] = field(default_factory=lambda: list(KEYWORD_SOURCES))
     max_results: int = 12
     enabled: bool = True
@@ -270,12 +275,14 @@ class TopicSubscription:
         issns: list[str] | None = None,
         rss_urls: list[str] | None = None,
         query_en: str = "",
+        exclude_terms: str = "",
     ) -> TopicSubscription:
         return cls(
             topic_id=uuid.uuid4().hex[:10],
             name=name.strip(),
             query=query.strip(),
             query_en=query_en.strip(),
+            exclude_terms=exclude_terms.strip(),
             sources=list(sources) if sources else list(KEYWORD_SOURCES),
             max_results=max(1, min(50, int(max_results))),
             enabled=enabled,

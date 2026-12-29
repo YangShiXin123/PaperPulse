@@ -7,7 +7,11 @@ from ..fetchers import fetch_ad_hoc, fetch_topics
 from ..journal_metrics import get_journal_metrics_service
 from ..models import AISettings, Paper, TopicSubscription
 from ..storage import PaperStorage
-from ..translator import enrich_papers_titles_zh, extract_zh_title_from_summary
+from ..translator import (
+    enrich_papers_titles_zh,
+    extract_zh_title_from_summary,
+    translate_abstract_to_zh,
+)
 
 
 def _enrich_paper_batch(
@@ -191,5 +195,36 @@ class AISummaryWorker(QThread):
                     self._paper.title_zh = zh_from_ai
                     self._storage.update_enrichment(self._paper.paper_id, title_zh=zh_from_ai)
             self.finished_ok.emit(self._paper.paper_id, summary)
+        except Exception as exc:  # noqa: BLE001
+            self.finished_err.emit(self._paper.paper_id, str(exc))
+
+
+class AbstractTranslateWorker(QThread):
+    """Free no-key English->Chinese abstract translator with SQLite caching."""
+
+    finished_ok = Signal(str, str)  # paper_id, abstract_zh
+    finished_err = Signal(str, str)  # paper_id, error_msg
+
+    def __init__(
+        self,
+        storage: PaperStorage,
+        paper: Paper,
+        *,
+        persist: bool = True,
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self._storage = storage
+        self._paper = paper
+        self._persist = persist
+
+    def run(self) -> None:
+        try:
+            zh = translate_abstract_to_zh(self._paper.abstract)
+            if not zh:
+                raise RuntimeError("翻译结果为空，请稍后重试。")
+            if self._persist:
+                self._storage.save_abstract_zh(self._paper.paper_id, zh)
+            self.finished_ok.emit(self._paper.paper_id, zh)
         except Exception as exc:  # noqa: BLE001
             self.finished_err.emit(self._paper.paper_id, str(exc))

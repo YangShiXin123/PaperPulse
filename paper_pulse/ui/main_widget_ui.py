@@ -224,10 +224,10 @@ class MainWidgetUIMixin:
         self.source_scroll.setWidget(source_container)
         box.addWidget(self.source_scroll)
 
-        # Row 2: Unread toggle, sort dropdown, and mark-all-read action
+        # Row 2: Unread toggle, Top-Journal toggle, sort dropdown, and mark-all-read action
         ctrl_row = QHBoxLayout()
         ctrl_row.setContentsMargins(0, 0, 0, 0)
-        ctrl_row.setSpacing(8)
+        ctrl_row.setSpacing(6)
 
         self.unread_only_btn = QPushButton("仅未读")
         self.unread_only_btn.setObjectName("PillBtn")
@@ -235,10 +235,18 @@ class MainWidgetUIMixin:
         self.unread_only_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         ctrl_row.addWidget(self.unread_only_btn)
 
+        self.top_journal_btn = QPushButton("仅顶刊")
+        self.top_journal_btn.setObjectName("PillBtn")
+        self.top_journal_btn.setCheckable(True)
+        self.top_journal_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.top_journal_btn.setToolTip("仅显示 JCR Q1 或 2026 新锐 1 区期刊论文")
+        ctrl_row.addWidget(self.top_journal_btn)
+
         self.sort_combo = QComboBox()
         self.sort_combo.addItem("最新发表", "date")
+        self.sort_combo.addItem("按影响因子", "impact_factor")
         self.sort_combo.addItem("最高引用", "citations")
-        self.sort_combo.setMinimumWidth(92)
+        self.sort_combo.setMinimumWidth(96)
         self.sort_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
         ctrl_row.addWidget(self.sort_combo)
 

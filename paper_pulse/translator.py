@@ -393,3 +393,79 @@ def enrich_papers_titles_zh(papers: list[Paper]) -> int:
             p.title_zh = zh
             updated += 1
     return updated
+
+
+def translate_abstract_to_zh(abstract: str, *, timeout: float = 12.0) -> str:
+    """Free no-key English->Chinese abstract translation with chunking and proxy->direct fallback."""
+    text = clean_whitespace(abstract)
+    if not text:
+        return ""
+    if has_chinese(text):
+        return text
+
+    modes = (True, False) if _has_system_proxy() else (True,)
+    http_timeout = httpx.Timeout(connect=min(5.0, timeout), read=timeout, write=timeout, pool=5.0)
+
+    # 1. Try Google GTX first (supports long abstracts in 1-2 requests cleanly)
+    gtx_chunks: list[str] = []
+    sentences = re.split(r"(?<=[.!?])\s+", text)
+    buf = ""
+    for sent in sentences:
+        if buf and len(buf) + len(sent) + 1 > 1600:
+            gtx_chunks.append(buf)
+            buf = sent
+        else:
+            buf = f"{buf} {sent}".strip() if buf else sent
+    if buf:
+        gtx_chunks.append(buf)
+
+    for trust_env in modes:
+        try:
+            parts: list[str] = []
+            with httpx.Client(timeout=http_timeout, follow_redirects=True, trust_env=trust_env) as client:
+                for chunk in gtx_chunks:
+                    translated = clean_whitespace(_google_translate_text(client, chunk, sl="en", tl="zh-CN"))
+                    if not translated:
+                        raise RuntimeError("empty translation chunk")
+                    parts.append(translated)
+            joined = clean_whitespace(" ".join(parts))
+            if joined and has_chinese(joined):
+                return joined
+        except Exception:  # noqa: BLE001
+            continue
+
+    # 2. Fallback to MyMemory direct/proxy (max ~450 chars per request)
+    mm_chunks: list[str] = []
+    buf = ""
+    for sent in sentences:
+        if len(sent) > 440:
+            if buf:
+                mm_chunks.append(buf)
+                buf = ""
+            for i in range(0, len(sent), 440):
+                mm_chunks.append(sent[i : i + 440])
+            continue
+        if buf and len(buf) + len(sent) + 1 > 440:
+            mm_chunks.append(buf)
+            buf = sent
+        else:
+            buf = f"{buf} {sent}".strip() if buf else sent
+    if buf:
+        mm_chunks.append(buf)
+
+    for trust_env in reversed(modes):
+        try:
+            parts = []
+            with httpx.Client(timeout=http_timeout, follow_redirects=True, trust_env=trust_env) as client:
+                for chunk in mm_chunks:
+                    translated = _mymemory_translate_single(client, chunk, langpair="en|zh-CN")
+                    if not translated:
+                        raise RuntimeError("empty mymemory chunk")
+                    parts.append(translated)
+            joined = clean_whitespace(" ".join(parts))
+            if joined and has_chinese(joined):
+                return joined
+        except Exception:  # noqa: BLE001
+            continue
+
+    raise RuntimeError("免费翻译服务暂时不可用（请检查网络或代理后重试）。")

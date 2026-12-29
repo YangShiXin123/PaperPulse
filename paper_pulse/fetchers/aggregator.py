@@ -58,6 +58,7 @@ class _FetchTask:
     lookback_days: int
     issns: list[str] = field(default_factory=list)
     rss_urls: list[str] = field(default_factory=list)
+    exclude_terms: list[str] = field(default_factory=list)
     label_hint: str = ""
 
 
@@ -191,6 +192,34 @@ def filter_relevant_papers(papers: list[Paper], query: str, *, limit: int | None
     return result[:limit] if limit else result
 
 
+def filter_excluded_papers(papers: list[Paper], exclude_terms: list[str]) -> list[Paper]:
+    """Drop papers whose title, abstract, or categories match any user-specified exclusion term."""
+    clean_terms = [t.strip() for t in (exclude_terms or []) if t and t.strip()]
+    if not papers or not clean_terms:
+        return papers
+
+    patterns: list[re.Pattern[str]] = []
+    for raw in clean_terms:
+        term = raw.strip().strip('"').strip()
+        if not term:
+            continue
+        if " " in term or "-" in term:
+            patterns.append(_phrase_pattern(term))
+        else:
+            patterns.append(_token_pattern(term))
+
+    if not patterns:
+        return papers
+
+    kept: list[Paper] = []
+    for paper in papers:
+        haystack = f"{paper.title or ''} {paper.abstract or ''} {' '.join(paper.categories or [])}"
+        if any(pat.search(haystack) for pat in patterns):
+            continue
+        kept.append(paper)
+    return kept
+
+
 def _call_fetcher(task: _FetchTask) -> list[Paper]:
     fetcher = FETCHER_REGISTRY.get(task.source_name)
     if fetcher is None:
@@ -203,22 +232,27 @@ def _call_fetcher(task: _FetchTask) -> list[Paper]:
             topic_id=task.topic_id,
             issns=task.issns or None,
         )
-        return filter_relevant_papers(raw, task.query, limit=task.max_results) if task.query.strip() else raw
+        filtered = filter_relevant_papers(raw, task.query) if task.query.strip() else raw
+        filtered = filter_excluded_papers(filtered, task.exclude_terms)
+        return filtered[: task.max_results]
     if task.source_name == SOURCE_RSS and isinstance(fetcher, RssFetcher):
-        return fetcher.fetch(
+        raw = fetcher.fetch(
             task.query,
             max_results=task.max_results,
             lookback_days=task.lookback_days,
             topic_id=task.topic_id,
             rss_urls=task.rss_urls or None,
         )
+        return filter_excluded_papers(raw, task.exclude_terms)
     raw = fetcher.fetch(
         task.query,
         max_results=task.max_results,
         lookback_days=task.lookback_days,
         topic_id=task.topic_id,
     )
-    return filter_relevant_papers(raw, task.query, limit=task.max_results) if task.query.strip() else raw
+    filtered = filter_relevant_papers(raw, task.query) if task.query.strip() else raw
+    filtered = filter_excluded_papers(filtered, task.exclude_terms)
+    return filtered[: task.max_results]
 
 
 def _execute_task(task: _FetchTask) -> list[Paper]:
@@ -288,6 +322,7 @@ def fetch_topics(
 
         effective_query = topic.query_en.strip() or topic.query.strip()
         sub_queries = expand_search_queries(effective_query) if effective_query else []
+        excluded = expand_search_queries(topic.exclude_terms) if topic.exclude_terms.strip() else []
         per_q_max = (
             max(4, (topic.max_results + len(sub_queries) - 1) // len(sub_queries) + 1)
             if len(sub_queries) > 1
@@ -309,6 +344,7 @@ def fetch_topics(
                                 max_results=per_rss,
                                 lookback_days=lookback_days,
                                 rss_urls=[rss_url],
+                                exclude_terms=list(excluded),
                                 label_hint=topic.name or rss_url,
                             )
                         )
@@ -323,6 +359,7 @@ def fetch_topics(
                                 max_results=per_q_max,
                                 lookback_days=lookback_days,
                                 issns=list(topic.issns),
+                                exclude_terms=list(excluded),
                                 label_hint=f"{topic.name}:{sq}" if topic.name else sq,
                             )
                         )
@@ -335,6 +372,7 @@ def fetch_topics(
                             max_results=topic.max_results,
                             lookback_days=lookback_days,
                             issns=list(topic.issns),
+                            exclude_terms=list(excluded),
                             label_hint=topic.name or ",".join(topic.issns),
                         )
                     )
@@ -347,6 +385,7 @@ def fetch_topics(
                             topic_id=topic.topic_id,
                             max_results=per_q_max,
                             lookback_days=lookback_days,
+                            exclude_terms=list(excluded),
                             label_hint=sq,
                         )
                     )

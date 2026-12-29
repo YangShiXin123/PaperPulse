@@ -246,6 +246,11 @@ class SettingsDialog(QDialog):
         q_hint.setWordWrap(True)
         form.addRow("", q_hint)
 
+        self.topic_exclude_edit = QLineEdit()
+        self.topic_exclude_edit.setPlaceholderText("可选，屏蔽无关领域词（支持中英文，逗号/顿号分隔，如：parallel, encryption, 并行计算）")
+        self.topic_exclude_edit.textChanged.connect(self._sync_topic_from_form)
+        form.addRow("排除关键词：", self.topic_exclude_edit)
+
         sources_col = QVBoxLayout()
         sources_col.setSpacing(4)
         sources_r1 = QHBoxLayout()
@@ -349,6 +354,7 @@ class SettingsDialog(QDialog):
             self.topic_query_edit,
             self.topic_query_en_edit,
             self.retranslate_query_btn,
+            self.topic_exclude_edit,
             self.src_arxiv_cb,
             self.src_openalex_cb,
             self.src_pubmed_cb,
@@ -375,6 +381,7 @@ class SettingsDialog(QDialog):
         self.topic_name_edit.setText(topic.name)
         self.topic_query_edit.setText(topic.query)
         self.topic_query_en_edit.setText(topic.query_en)
+        self.topic_exclude_edit.setText(topic.exclude_terms)
         self.retranslate_query_btn.setEnabled(has_chinese(topic.query))
         self.src_arxiv_cb.setChecked(SOURCE_ARXIV in topic.sources)
         self.src_openalex_cb.setChecked(SOURCE_OPENALEX in topic.sources)
@@ -587,6 +594,7 @@ class SettingsDialog(QDialog):
         topic.name = self.topic_name_edit.text().strip() or "新研究方向"
         topic.query = self.topic_query_edit.text().strip()
         topic.query_en = self.topic_query_en_edit.text().strip()
+        topic.exclude_terms = self.topic_exclude_edit.text().strip()
         topic.issns = parse_issns(self.topic_issns_edit.text())
         topic.rss_urls = [
             line.strip()

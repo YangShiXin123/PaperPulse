@@ -38,7 +38,13 @@ from .settings_dialog import SettingsDialog
 from .theme import build_app_icon, build_stylesheet
 from .tray_and_dock import EdgeDockController, TrayController
 from .update_dialog import UpdateCheckWorker, UpdateDialog
-from .workers import AISummaryWorker, AdHocSearchWorker, EnrichExistingWorker, SyncWorker
+from .workers import (
+    AISummaryWorker,
+    AbstractTranslateWorker,
+    AdHocSearchWorker,
+    EnrichExistingWorker,
+    SyncWorker,
+)
 
 _MODE_CYCLE = (DESKTOP_MODE_DESKTOP, DESKTOP_MODE_NORMAL, DESKTOP_MODE_TOP)
 _MODE_LABELS = {DESKTOP_MODE_DESKTOP: "📌 贴壁", DESKTOP_MODE_NORMAL: "🪟 常规", DESKTOP_MODE_TOP: "⬆️ 置顶"}
@@ -71,6 +77,7 @@ class PaperPulseWidget(MainWidgetUIMixin, QWidget):
         self._pending_resync = False
         self._search_worker: AdHocSearchWorker | None = None
         self._ai_worker: AISummaryWorker | None = None
+        self._abs_translate_worker: AbstractTranslateWorker | None = None
         self._enrich_worker: EnrichExistingWorker | None = None
         self._update_worker: UpdateCheckWorker | None = None
         self._available_release: ReleaseInfo | None = None
@@ -126,6 +133,7 @@ class PaperPulseWidget(MainWidgetUIMixin, QWidget):
         for src, btn in self.source_buttons.items():
             btn.clicked.connect(lambda _=False, s=src: self._select_source(s))
         self.unread_only_btn.toggled.connect(lambda _: self._reload_feed())
+        self.top_journal_btn.toggled.connect(lambda _: self._reload_feed())
         self.sort_combo.currentIndexChanged.connect(lambda _: self._reload_feed())
         self.mark_all_read_btn.clicked.connect(self._mark_all_read)
         self.export_bib_btn.clicked.connect(lambda: self.export_bibtex(starred_only=(self._active_topic_id == "starred")))
@@ -133,6 +141,7 @@ class PaperPulseWidget(MainWidgetUIMixin, QWidget):
         self.detail_win.star_toggled.connect(self._on_star_toggled)
         self.detail_win.read_toggled.connect(self._on_read_toggled)
         self.detail_win.ai_summary_requested.connect(self._on_ai_summary_requested)
+        self.detail_win.abstract_translate_requested.connect(self._on_abstract_translate_requested)
         self.detail_win.open_ai_settings_requested.connect(lambda: self.open_settings(2))
 
         self.tray.toggle_visibility_requested.connect(self.toggle_visibility)
@@ -296,14 +305,26 @@ class PaperPulseWidget(MainWidgetUIMixin, QWidget):
             btn.setChecked(key == source)
         self._reload_feed()
 
+    @staticmethod
+    def _parse_if_float(val: str) -> float:
+        try:
+            return float(val) if val else -1.0
+        except (TypeError, ValueError):
+            return -1.0
+
     def _current_papers(self) -> list[Paper]:
         sort_by = str(self.sort_combo.currentData() or "date")
+        top_only = self.top_journal_btn.isChecked()
         if self._adhoc_papers is not None:
             items = list(self._adhoc_papers)
             if self._active_source != "all":
                 items = [p for p in items if self._active_source in p.sources]
+            if top_only:
+                items = [p for p in items if p.jcr_quartile.upper() == "Q1" or p.xr_rank == "1区"]
             if sort_by == "citations":
                 items.sort(key=lambda p: (p.citation_count, p.published_date), reverse=True)
+            elif sort_by == "impact_factor":
+                items.sort(key=lambda p: (self._parse_if_float(p.impact_factor), p.published_date), reverse=True)
             else:
                 items.sort(key=lambda p: (p.published_date, p.citation_count), reverse=True)
             return items
@@ -312,6 +333,7 @@ class PaperPulseWidget(MainWidgetUIMixin, QWidget):
             source=self._active_source,
             starred_only=(self._active_topic_id == "starred"),
             unread_only=self.unread_only_btn.isChecked(),
+            top_journal_only=top_only,
             search_text=self.search_input.text(),
             sort_by=sort_by,
         )
@@ -411,8 +433,11 @@ class PaperPulseWidget(MainWidgetUIMixin, QWidget):
         self.storage.set_meta("last_sync_at", now_str)
         self._reload_feed()
         msg = f"同步完成 ({now_str}) · 新增 {new_count} 篇 / 抓取 {total} 篇"
-        if str(self.sort_combo.currentData() or "date") == "citations":
+        cur_sort = str(self.sort_combo.currentData() or "date")
+        if cur_sort == "citations":
             msg += " · 当前按高引排序"
+        elif cur_sort == "impact_factor":
+            msg += " · 当前按影响因子排序"
         if errors:
             msg += f" · {len(errors)} 个源提示"
             self.status_lbl.setToolTip("\n".join(errors))
@@ -582,6 +607,28 @@ class PaperPulseWidget(MainWidgetUIMixin, QWidget):
             self.detail_win.title_zh_label.setVisible(True)
         self._reload_feed()
 
+    def _on_abstract_translate_requested(self, paper_id: str) -> None:
+        paper = self._visible_papers.get(paper_id) or self.storage.get_paper(paper_id)
+        if not paper or not paper.abstract:
+            return
+        if self._abs_translate_worker and self._abs_translate_worker.isRunning():
+            return
+        self.detail_win.set_abstract_translating(paper_id)
+        self._abs_translate_worker = AbstractTranslateWorker(
+            self.storage,
+            paper,
+            persist=(self._adhoc_papers is None),
+            parent=self,
+        )
+        self._abs_translate_worker.finished_ok.connect(self._on_abstract_translate_ok)
+        self._abs_translate_worker.finished_err.connect(self.detail_win.set_abstract_zh_error)
+        self._abs_translate_worker.start()
+
+    def _on_abstract_translate_ok(self, paper_id: str, abstract_zh: str) -> None:
+        if paper_id in self._visible_papers:
+            self._visible_papers[paper_id].abstract_zh = abstract_zh
+        self.detail_win.set_abstract_zh_result(paper_id, abstract_zh)
+
     def _show_message(
         self,
         icon: QMessageBox.Icon,
@@ -614,7 +661,13 @@ class PaperPulseWidget(MainWidgetUIMixin, QWidget):
             self.status_lbl.setText(f"✓ 已导出 {len(papers)} 篇文献到 {Path(path).name}")
 
     def _has_active_workers(self) -> bool:
-        workers = (self._sync_worker, self._search_worker, self._ai_worker, self._enrich_worker)
+        workers = (
+            self._sync_worker,
+            self._search_worker,
+            self._ai_worker,
+            self._abs_translate_worker,
+            self._enrich_worker,
+        )
         return any(w is not None and w.isRunning() for w in workers)
 
     def _migrate_data_dir(self, new_dir: str, load_existing: bool = False) -> tuple[bool, str]:
@@ -655,7 +708,15 @@ class PaperPulseWidget(MainWidgetUIMixin, QWidget):
         old_bilingual = self.settings.bilingual_titles
         old_es_key = self.settings.easyscholar_key
         old_map = {
-            t.topic_id: (t.query, t.query_en, tuple(t.sources), t.enabled, tuple(t.issns), tuple(t.rss_urls))
+            t.topic_id: (
+                t.query,
+                t.query_en,
+                t.exclude_terms,
+                tuple(t.sources),
+                t.enabled,
+                tuple(t.issns),
+                tuple(t.rss_urls),
+            )
             for t in self.topics
         }
         auto_filled_en = dlg.initial_auto_en_map()
@@ -671,7 +732,15 @@ class PaperPulseWidget(MainWidgetUIMixin, QWidget):
         self._reset_sync_timer()
 
         new_map = {
-            t.topic_id: (t.query, t.query_en, tuple(t.sources), t.enabled, tuple(t.issns), tuple(t.rss_urls))
+            t.topic_id: (
+                t.query,
+                t.query_en,
+                t.exclude_terms,
+                tuple(t.sources),
+                t.enabled,
+                tuple(t.issns),
+                tuple(t.rss_urls),
+            )
             for t in self.topics
         }
 

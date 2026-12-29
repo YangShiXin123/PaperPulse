@@ -24,6 +24,7 @@ class PaperDetailWindow(QWidget):
     star_toggled = Signal(str, bool)
     read_toggled = Signal(str, bool)
     ai_summary_requested = Signal(str, bool)  # paper_id, force_refresh
+    abstract_translate_requested = Signal(str)  # paper_id
     open_ai_settings_requested = Signal()
 
     def __init__(self, parent=None) -> None:
@@ -32,6 +33,7 @@ class PaperDetailWindow(QWidget):
         self._drag_offset: QPoint | None = None
         self._ai_configured = False
         self._bib_visible = False
+        self._abs_showing_zh = False
 
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
@@ -181,6 +183,12 @@ class PaperDetailWindow(QWidget):
         abs_header.addWidget(abs_title)
         abs_header.addStretch(1)
 
+        self.translate_abs_btn = QPushButton("🌐 译为中文")
+        self.translate_abs_btn.setObjectName("IconBtn")
+        self.translate_abs_btn.setToolTip("免 API Key 免费翻译英文摘要并缓存到本地")
+        self.translate_abs_btn.clicked.connect(self._on_translate_abstract_clicked)
+        abs_header.addWidget(self.translate_abs_btn)
+
         self.bib_toggle_btn = QPushButton("预览 BibTeX")
         self.bib_toggle_btn.setObjectName("IconBtn")
         self.bib_toggle_btn.clicked.connect(self._toggle_bib_preview)
@@ -288,7 +296,9 @@ class PaperDetailWindow(QWidget):
         self.star_btn.setText("★ 已收藏" if paper.is_starred else "☆ 收藏")
         self.read_btn.setText("标为未读" if paper.is_read else "标为已读")
 
-        self.abstract_browser.setPlainText(paper.abstract or "该文献暂未返回摘要内容，可点击上方「原文」查看。")
+        self._abs_showing_zh = bool(paper.abstract_zh)
+        self.translate_abs_btn.setEnabled(bool(paper.abstract))
+        self._render_abstract_view()
 
         if paper.ai_summary:
             self.ai_browser.setMarkdown(paper.ai_summary)
@@ -334,6 +344,52 @@ class PaperDetailWindow(QWidget):
             self.ai_run_btn.setEnabled(True)
             self.ai_run_btn.setText("重试")
 
+    def _render_abstract_view(self) -> None:
+        if not self._paper:
+            return
+        if self._abs_showing_zh and self._paper.abstract_zh:
+            self.abstract_browser.setPlainText(self._paper.abstract_zh)
+            self.translate_abs_btn.setText("查看英文")
+        else:
+            self._abs_showing_zh = False
+            self.abstract_browser.setPlainText(
+                self._paper.abstract or "该文献暂未返回摘要内容，可点击上方「原文」查看。"
+            )
+            self.translate_abs_btn.setText("🌐 查看中文" if self._paper.abstract_zh else "🌐 译为中文")
+
+    def _on_translate_abstract_clicked(self) -> None:
+        if not self._paper or not self._paper.abstract:
+            return
+        if self._bib_visible:
+            self._bib_visible = False
+            self.bib_toggle_btn.setText("预览 BibTeX")
+        if self._paper.abstract_zh:
+            self._abs_showing_zh = not self._abs_showing_zh
+            self._render_abstract_view()
+            return
+        self.abstract_translate_requested.emit(self._paper.paper_id)
+
+    def set_abstract_translating(self, paper_id: str) -> None:
+        if self._paper and self._paper.paper_id == paper_id:
+            self.translate_abs_btn.setEnabled(False)
+            self.translate_abs_btn.setText("翻译中...")
+            self.status_hint.setText("正在免费翻译英文摘要，请稍候...")
+
+    def set_abstract_zh_result(self, paper_id: str, abstract_zh: str) -> None:
+        if self._paper and self._paper.paper_id == paper_id:
+            self._paper.abstract_zh = abstract_zh
+            self._abs_showing_zh = True
+            self.translate_abs_btn.setEnabled(True)
+            if not self._bib_visible:
+                self._render_abstract_view()
+            self.status_hint.setText("✓ 中文摘要已生成并缓存到本地")
+
+    def set_abstract_zh_error(self, paper_id: str, error_msg: str) -> None:
+        if self._paper and self._paper.paper_id == paper_id:
+            self.translate_abs_btn.setEnabled(True)
+            self.translate_abs_btn.setText("🌐 重试翻译")
+            self.status_hint.setText(f"摘要翻译失败：{error_msg[:60]}")
+
     def _position_beside(self, anchor: QWidget) -> None:
         screen = anchor.screen() or QGuiApplication.primaryScreen()
         avail = screen.availableGeometry()
@@ -377,7 +433,7 @@ class PaperDetailWindow(QWidget):
             self.abstract_browser.setPlainText(paper_to_bibtex(self._paper, include_abstract=False))
             self.bib_toggle_btn.setText("返回摘要")
         else:
-            self.abstract_browser.setPlainText(self._paper.abstract or "该文献暂未返回摘要内容。")
+            self._render_abstract_view()
             self.bib_toggle_btn.setText("预览 BibTeX")
 
     def _toggle_star(self) -> None:

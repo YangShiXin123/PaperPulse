@@ -11,6 +11,7 @@ from .models import (
     AppSettings,
     Paper,
     TopicSubscription,
+    clean_whitespace,
     default_topics,
     normalize_title,
 )
@@ -248,6 +249,7 @@ class PaperStorage:
                     title_zh TEXT NOT NULL DEFAULT '',
                     authors_json TEXT NOT NULL,
                     abstract TEXT NOT NULL,
+                    abstract_zh TEXT NOT NULL DEFAULT '',
                     published_date TEXT NOT NULL,
                     source TEXT NOT NULL,
                     sources_json TEXT NOT NULL,
@@ -280,6 +282,7 @@ class PaperStorage:
                     name TEXT NOT NULL,
                     query TEXT NOT NULL,
                     query_en TEXT NOT NULL DEFAULT '',
+                    exclude_terms TEXT NOT NULL DEFAULT '',
                     sources_json TEXT NOT NULL,
                     max_results INTEGER NOT NULL DEFAULT 12,
                     enabled INTEGER NOT NULL DEFAULT 1,
@@ -300,6 +303,7 @@ class PaperStorage:
             }
             for col_name, col_def in (
                 ("title_zh", "TEXT NOT NULL DEFAULT ''"),
+                ("abstract_zh", "TEXT NOT NULL DEFAULT ''"),
                 ("issn", "TEXT NOT NULL DEFAULT ''"),
                 ("impact_factor", "TEXT NOT NULL DEFAULT ''"),
                 ("jcr_quartile", "TEXT NOT NULL DEFAULT ''"),
@@ -314,6 +318,7 @@ class PaperStorage:
             }
             for col_name, col_def in (
                 ("query_en", "TEXT NOT NULL DEFAULT ''"),
+                ("exclude_terms", "TEXT NOT NULL DEFAULT ''"),
                 ("issns_json", "TEXT NOT NULL DEFAULT '[]'"),
                 ("rss_urls_json", "TEXT NOT NULL DEFAULT '[]'"),
             ):
@@ -338,6 +343,7 @@ class PaperStorage:
             title_zh=row["title_zh"] or "",
             authors=json.loads(row["authors_json"] or "[]"),
             abstract=row["abstract"] or "",
+            abstract_zh=row["abstract_zh"] or "",
             published_date=row["published_date"] or "",
             source=row["source"] or "arxiv",
             sources=json.loads(row["sources_json"] or "[]"),
@@ -397,6 +403,7 @@ class PaperStorage:
                             title_zh = ?,
                             authors_json = ?,
                             abstract = ?,
+                            abstract_zh = ?,
                             published_date = ?,
                             sources_json = ?,
                             url = ?,
@@ -422,6 +429,7 @@ class PaperStorage:
                             merged.title_zh,
                             json.dumps(merged.authors, ensure_ascii=False),
                             merged.abstract,
+                            merged.abstract_zh,
                             merged.published_date,
                             json.dumps(merged.sources, ensure_ascii=False),
                             merged.url,
@@ -447,13 +455,13 @@ class PaperStorage:
                     self._conn.execute(
                         """
                         INSERT INTO papers (
-                            paper_id, norm_title, title, title_zh, authors_json, abstract,
+                            paper_id, norm_title, title, title_zh, authors_json, abstract, abstract_zh,
                             published_date, source, sources_json, url, pdf_url,
                             doi, arxiv_id, pmid, venue, issn, impact_factor,
                             jcr_quartile, xr_rank, xr_category, citation_count,
                             categories_json, topic_ids_json, fetched_at,
                             is_read, is_starred, is_new, ai_summary
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             incoming.paper_id,
@@ -462,6 +470,7 @@ class PaperStorage:
                             incoming.title_zh,
                             json.dumps(incoming.authors, ensure_ascii=False),
                             incoming.abstract,
+                            incoming.abstract_zh,
                             incoming.published_date,
                             incoming.source,
                             json.dumps(incoming.sources, ensure_ascii=False),
@@ -495,6 +504,7 @@ class PaperStorage:
         source: str | None = None,
         starred_only: bool = False,
         unread_only: bool = False,
+        top_journal_only: bool = False,
         search_text: str = "",
         sort_by: str = "date",
         limit: int = 250,
@@ -506,6 +516,8 @@ class PaperStorage:
             clauses.append("is_starred = 1")
         if unread_only:
             clauses.append("is_read = 0")
+        if top_journal_only:
+            clauses.append("(UPPER(jcr_quartile) = 'Q1' OR xr_rank = '1区')")
         if source and source != "all":
             clauses.append("sources_json LIKE ?")
             params.append(f'%"{source}"%')
@@ -515,13 +527,18 @@ class PaperStorage:
         if search_text.strip():
             like = f"%{search_text.strip()}%"
             clauses.append(
-                "(title LIKE ? OR title_zh LIKE ? OR abstract LIKE ? OR authors_json LIKE ? OR venue LIKE ? OR doi LIKE ?)"
+                "(title LIKE ? OR title_zh LIKE ? OR abstract LIKE ? OR abstract_zh LIKE ? OR authors_json LIKE ? OR venue LIKE ? OR doi LIKE ?)"
             )
-            params.extend([like, like, like, like, like, like])
+            params.extend([like, like, like, like, like, like, like])
 
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         if sort_by == "citations":
             order_sql = "ORDER BY citation_count DESC, published_date DESC, fetched_at DESC"
+        elif sort_by == "impact_factor":
+            order_sql = (
+                "ORDER BY CASE WHEN impact_factor != '' THEN 0 ELSE 1 END ASC, "
+                "CAST(impact_factor AS REAL) DESC, published_date DESC, fetched_at DESC"
+            )
         else:
             order_sql = "ORDER BY published_date DESC, is_new DESC, fetched_at DESC"
 
@@ -561,6 +578,13 @@ class PaperStorage:
             self._conn.execute(
                 "UPDATE papers SET ai_summary = ? WHERE paper_id = ?",
                 (summary, paper_id),
+            )
+
+    def save_abstract_zh(self, paper_id: str, abstract_zh: str) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "UPDATE papers SET abstract_zh = ? WHERE paper_id = ?",
+                (clean_whitespace(abstract_zh), paper_id),
             )
 
     def update_enrichment(
@@ -655,6 +679,7 @@ class PaperStorage:
                     name=r["name"],
                     query=r["query"],
                     query_en=r["query_en"] or "",
+                    exclude_terms=r["exclude_terms"] or "",
                     sources=json.loads(r["sources_json"] or "[]"),
                     max_results=int(r["max_results"]),
                     enabled=bool(r["enabled"]),
@@ -672,9 +697,9 @@ class PaperStorage:
                 self._conn.execute(
                     """
                     INSERT INTO topics (
-                        topic_id, position, name, query, query_en, sources_json,
+                        topic_id, position, name, query, query_en, exclude_terms, sources_json,
                         max_results, enabled, color, issns_json, rss_urls_json
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         topic.topic_id,
@@ -682,6 +707,7 @@ class PaperStorage:
                         topic.name,
                         topic.query,
                         topic.query_en,
+                        topic.exclude_terms,
                         json.dumps(topic.sources, ensure_ascii=False),
                         topic.max_results,
                         int(topic.enabled),
