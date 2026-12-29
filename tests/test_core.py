@@ -762,6 +762,13 @@ def test_fallback_http_client_if_sort_top_journal_exclude_and_abstract_zh(
         reloaded = store.get_paper("doi:10.1/if26")
         assert reloaded is not None and reloaded.abstract_zh == "磁粒子成像最新进展。"
         assert len(store.list_papers(search_text="最新进展")) == 1
+
+        # Multi-source filter returns union of selected sources
+        p_pub = Paper(paper_id="pmid:99", title="PubMed Only", source=SOURCE_PUBMED)
+        p_oa = Paper(paper_id="doi:10.1/oa", title="OpenAlex Only", source=SOURCE_OPENALEX)
+        store.upsert_papers([p_pub, p_oa])
+        multi = store.list_papers(sources={SOURCE_PUBMED, SOURCE_OPENALEX})
+        assert {p.paper_id for p in multi} == {"pmid:99", "doi:10.1/oa"}
     finally:
         store.close()
 

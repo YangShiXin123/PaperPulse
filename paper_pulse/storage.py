@@ -502,6 +502,7 @@ class PaperStorage:
         *,
         topic_id: str | None = None,
         source: str | None = None,
+        sources: list[str] | set[str] | tuple[str, ...] | None = None,
         starred_only: bool = False,
         unread_only: bool = False,
         top_journal_only: bool = False,
@@ -518,7 +519,12 @@ class PaperStorage:
             clauses.append("is_read = 0")
         if top_journal_only:
             clauses.append("(UPPER(jcr_quartile) = 'Q1' OR xr_rank = '1区')")
-        if source and source != "all":
+        selected_sources = [s for s in (sources or []) if s and s != "all"]
+        if selected_sources:
+            or_parts = ["sources_json LIKE ?" for _ in selected_sources]
+            clauses.append(f"({' OR '.join(or_parts)})")
+            params.extend(f'%"{s}"%' for s in selected_sources)
+        elif source and source != "all":
             clauses.append("sources_json LIKE ?")
             params.append(f'%"{source}"%')
         if topic_id and topic_id not in ("all", "starred"):

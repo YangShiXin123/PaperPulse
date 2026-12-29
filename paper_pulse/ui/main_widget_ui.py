@@ -218,6 +218,11 @@ class MainWidgetUIMixin:
             btn.setCheckable(True)
             btn.setChecked(key == "all")
             btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+            btn.setToolTip(
+                "显示全部数据源（点击清除多选）"
+                if key == "all"
+                else f"筛选 {label}（支持多选，再次点击取消）"
+            )
             self.source_buttons[key] = btn
             source_row.addWidget(btn)
         source_row.addStretch(1)

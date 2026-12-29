@@ -140,37 +140,7 @@ class PaperDetailWindow(QWidget):
         action_row.addStretch(1)
         shell_layout.addLayout(action_row)
 
-        # AI Summary box
-        ai_box = QFrame()
-        ai_box.setObjectName("AIBox")
-        ai_layout = QVBoxLayout(ai_box)
-        ai_layout.setContentsMargins(10, 9, 10, 9)
-        ai_layout.setSpacing(6)
-
-        ai_header = QHBoxLayout()
-        ai_title = QLabel("✨ AI 中文翻译与要点提炼")
-        ai_title.setStyleSheet("font-size: 12.5px; font-weight: 700; color: #A78BFA;")
-        ai_header.addWidget(ai_title)
-        ai_header.addStretch(1)
-
-        self.ai_config_btn = QPushButton("配置 API")
-        self.ai_config_btn.setObjectName("IconBtn")
-        self.ai_config_btn.clicked.connect(self.open_ai_settings_requested.emit)
-        ai_header.addWidget(self.ai_config_btn)
-
-        self.ai_run_btn = QPushButton("生成速读")
-        self.ai_run_btn.setObjectName("PrimaryBtn")
-        self.ai_run_btn.clicked.connect(self._request_ai_summary)
-        ai_header.addWidget(self.ai_run_btn)
-        ai_layout.addLayout(ai_header)
-
-        self.ai_browser = QTextBrowser()
-        self.ai_browser.setOpenExternalLinks(True)
-        self.ai_browser.setMinimumHeight(135)
-        ai_layout.addWidget(self.ai_browser)
-        shell_layout.addWidget(ai_box, 3)
-
-        # Abstract box
+        # Abstract box (top, primary reading area)
         abs_box = QFrame()
         abs_box.setObjectName("AbstractBox")
         abs_layout = QVBoxLayout(abs_box)
@@ -196,9 +166,39 @@ class PaperDetailWindow(QWidget):
         abs_layout.addLayout(abs_header)
 
         self.abstract_browser = QTextBrowser()
-        self.abstract_browser.setMinimumHeight(120)
+        self.abstract_browser.setMinimumHeight(135)
         abs_layout.addWidget(self.abstract_browser)
-        shell_layout.addWidget(abs_box, 2)
+        shell_layout.addWidget(abs_box, 3)
+
+        # AI Summary box (below abstract)
+        ai_box = QFrame()
+        ai_box.setObjectName("AIBox")
+        ai_layout = QVBoxLayout(ai_box)
+        ai_layout.setContentsMargins(10, 9, 10, 9)
+        ai_layout.setSpacing(6)
+
+        ai_header = QHBoxLayout()
+        ai_title = QLabel("✨ AI 中文翻译与要点提炼")
+        ai_title.setStyleSheet("font-size: 12.5px; font-weight: 700; color: #A78BFA;")
+        ai_header.addWidget(ai_title)
+        ai_header.addStretch(1)
+
+        self.ai_config_btn = QPushButton("配置 API")
+        self.ai_config_btn.setObjectName("IconBtn")
+        self.ai_config_btn.clicked.connect(self.open_ai_settings_requested.emit)
+        ai_header.addWidget(self.ai_config_btn)
+
+        self.ai_run_btn = QPushButton("生成速读")
+        self.ai_run_btn.setObjectName("PrimaryBtn")
+        self.ai_run_btn.clicked.connect(self._request_ai_summary)
+        ai_header.addWidget(self.ai_run_btn)
+        ai_layout.addLayout(ai_header)
+
+        self.ai_browser = QTextBrowser()
+        self.ai_browser.setOpenExternalLinks(True)
+        self.ai_browser.setMinimumHeight(120)
+        ai_layout.addWidget(self.ai_browser)
+        shell_layout.addWidget(ai_box, 2)
 
         # Footer resize grip
         footer = QHBoxLayout()
@@ -225,6 +225,7 @@ class PaperDetailWindow(QWidget):
         self._ai_configured = ai_configured
         self._bib_visible = False
         self.bib_toggle_btn.setText("预览 BibTeX")
+        self.status_hint.setText("拖动顶部栏可移动此速读卡片")
 
         # Rebuild source badges
         while self.badges_layout.count():

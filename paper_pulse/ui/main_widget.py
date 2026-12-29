@@ -60,7 +60,7 @@ class PaperPulseWidget(MainWidgetUIMixin, QWidget):
         self.topics = self.storage.load_topics()
 
         self._active_topic_id = "all"
-        self._active_source = "all"
+        self._active_sources: set[str] = set()
         self._selected_paper_id = ""
         self._adhoc_query = ""
         self._adhoc_papers: list[Paper] | None = None
@@ -300,9 +300,20 @@ class PaperPulseWidget(MainWidgetUIMixin, QWidget):
         self._reload_feed()
 
     def _select_source(self, source: str) -> None:
-        self._active_source = source
+        all_concrete = {k for k in self.source_buttons if k != "all"}
+        if source == "all":
+            self._active_sources.clear()
+        else:
+            if source in self._active_sources:
+                self._active_sources.remove(source)
+            else:
+                self._active_sources.add(source)
+            if self._active_sources == all_concrete:
+                self._active_sources.clear()
+
+        is_all = not self._active_sources
         for key, btn in self.source_buttons.items():
-            btn.setChecked(key == source)
+            btn.setChecked(is_all if key == "all" else (key in self._active_sources))
         self._reload_feed()
 
     @staticmethod
@@ -317,8 +328,8 @@ class PaperPulseWidget(MainWidgetUIMixin, QWidget):
         top_only = self.top_journal_btn.isChecked()
         if self._adhoc_papers is not None:
             items = list(self._adhoc_papers)
-            if self._active_source != "all":
-                items = [p for p in items if self._active_source in p.sources]
+            if self._active_sources:
+                items = [p for p in items if any(s in self._active_sources for s in p.sources)]
             if top_only:
                 items = [p for p in items if p.jcr_quartile.upper() == "Q1" or p.xr_rank == "1区"]
             if sort_by == "citations":
@@ -330,7 +341,7 @@ class PaperPulseWidget(MainWidgetUIMixin, QWidget):
             return items
         return self.storage.list_papers(
             topic_id=None if self._active_topic_id in ("all", "starred") else self._active_topic_id,
-            source=self._active_source,
+            sources=self._active_sources or None,
             starred_only=(self._active_topic_id == "starred"),
             unread_only=self.unread_only_btn.isChecked(),
             top_journal_only=top_only,
@@ -452,7 +463,8 @@ class PaperPulseWidget(MainWidgetUIMixin, QWidget):
         query = self.search_input.text().strip()
         if not query or (self._search_worker and self._search_worker.isRunning()):
             return
-        sources = list(KEYWORD_SOURCES) if self._active_source == "all" else [self._active_source]
+        selected_kw = [s for s in KEYWORD_SOURCES if s in self._active_sources]
+        sources = selected_kw if self._active_sources and selected_kw else list(KEYWORD_SOURCES)
         self.live_search_btn.setEnabled(False)
         self.status_lbl.setText(f"正在全网检索「{query[:26]}」并匹配分区与中文标题...")
         self._search_worker = AdHocSearchWorker(
