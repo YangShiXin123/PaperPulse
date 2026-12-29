@@ -582,10 +582,29 @@ class PaperPulseWidget(MainWidgetUIMixin, QWidget):
             self.detail_win.title_zh_label.setVisible(True)
         self._reload_feed()
 
+    def _show_message(
+        self,
+        icon: QMessageBox.Icon,
+        title: str,
+        text: str,
+        buttons: QMessageBox.StandardButton = QMessageBox.StandardButton.Ok,
+        default_button: QMessageBox.StandardButton = QMessageBox.StandardButton.NoButton,
+    ) -> int:
+        box = QMessageBox(self)
+        box.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
+        box.setIcon(icon)
+        box.setWindowTitle(title)
+        box.setText(text)
+        box.setStandardButtons(buttons)
+        if default_button != QMessageBox.StandardButton.NoButton:
+            box.setDefaultButton(default_button)
+        QTimer.singleShot(0, lambda b=box: (b.raise_(), b.activateWindow()))
+        return box.exec()
+
     def export_bibtex(self, *, starred_only: bool = False) -> None:
         papers = self.storage.list_papers(starred_only=True, limit=500) if starred_only else self._current_papers()
         if not papers:
-            QMessageBox.information(self, "导出 BibTeX", "当前没有可导出的文献。")
+            self._show_message(QMessageBox.Icon.Information, "导出 BibTeX", "当前没有可导出的文献。")
             return
         self._dialog_open = True
         path, _ = QFileDialog.getSaveFileName(self, "导出 BibTeX (Zotero)", "paper_pulse_refs.bib", "BibTeX (*.bib)")
@@ -628,6 +647,7 @@ class PaperPulseWidget(MainWidgetUIMixin, QWidget):
         dlg.clear_cache_requested.connect(self._clear_cache)
         dlg.open_manual_requested.connect(self.open_user_manual)
         dlg.check_update_requested.connect(lambda: self.check_for_updates(silent=False))
+        QTimer.singleShot(0, lambda d=dlg: (d.raise_(), d.activateWindow()))
         accepted = dlg.exec() == SettingsDialog.DialogCode.Accepted
         self._dialog_open = False
         if not accepted:
@@ -700,8 +720,9 @@ class PaperPulseWidget(MainWidgetUIMixin, QWidget):
         info = release if isinstance(release, ReleaseInfo) else None
         if err:
             if not silent:
-                ans = QMessageBox.warning(
-                    self,
+                self.status_lbl.setText("检查更新失败")
+                ans = self._show_message(
+                    QMessageBox.Icon.Warning,
                     "检查更新失败",
                     f"无法连接 GitHub 获取版本信息：\n{err}\n\n是否直接在浏览器打开 Releases 页面查看？",
                     QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
@@ -713,8 +734,9 @@ class PaperPulseWidget(MainWidgetUIMixin, QWidget):
 
         if info is None:
             if not silent:
-                QMessageBox.information(
-                    self,
+                self.status_lbl.setText(f"✓ 当前已是最新版本 (v{__version__})")
+                self._show_message(
+                    QMessageBox.Icon.Information,
                     "检查更新",
                     f"当前已是最新版本（PaperPulse v{__version__}）。",
                 )
@@ -727,6 +749,8 @@ class PaperPulseWidget(MainWidgetUIMixin, QWidget):
 
         self.update_banner_lbl.setText(f"🎉 发现新版本 {info.tag_name}")
         self.update_banner.setVisible(True)
+        if not silent:
+            self.status_lbl.setText(f"✓ 发现新版本 {info.tag_name}")
         if silent:
             if self.settings.notify_new_papers:
                 self.tray.notify(
@@ -746,6 +770,7 @@ class PaperPulseWidget(MainWidgetUIMixin, QWidget):
         dlg.setStyleSheet(build_stylesheet(self.settings.theme))
         dlg.ignore_version_requested.connect(self._ignore_update_version)
         dlg.quit_for_update_requested.connect(self.quit_app)
+        QTimer.singleShot(0, lambda d=dlg: (d.raise_(), d.activateWindow()))
         dlg.exec()
         self._dialog_open = False
 

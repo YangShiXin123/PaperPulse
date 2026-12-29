@@ -3,7 +3,7 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import QThread, QUrl, Signal
+from PySide6.QtCore import Qt, QThread, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QDialog,
@@ -80,6 +80,7 @@ class UpdateDialog(QDialog):
     def __init__(self, release: ReleaseInfo, parent=None) -> None:
         super().__init__(parent)
         self.setObjectName("SettingsDialog")
+        self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
         self.setWindowTitle(f"发现新版本 {release.tag_name} — PaperPulse")
         self.resize(560, 440)
         self.setMinimumSize(480, 380)

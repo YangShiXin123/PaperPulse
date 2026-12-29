@@ -115,6 +115,7 @@ class SettingsDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         self.setObjectName("SettingsDialog")
+        self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
         self.setWindowTitle("PaperPulse 设置与订阅管理")
         self.resize(750, 650)
         self.setMinimumSize(680, 585)

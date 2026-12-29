@@ -58,6 +58,7 @@ class TopJournalPresetDialog(QDialog):
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self.setObjectName("SettingsDialog")
+        self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
         self.setWindowTitle("常用顶刊预设（可多选 · Nature / IEEE / Optica / SPIE / Elsevier）")
         self.resize(670, 480)
         self._selected: list[JournalPreset] = []

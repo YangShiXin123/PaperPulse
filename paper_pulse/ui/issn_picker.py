@@ -21,6 +21,7 @@ class JournalIssnPickerDialog(QDialog):
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self.setObjectName("SettingsDialog")
+        self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
         self.setWindowTitle("查询期刊 ISSN（离线 2.3 万刊库）")
         self.resize(560, 400)
         self._selected: dict[str, str] | None = None

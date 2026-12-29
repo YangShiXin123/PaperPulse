@@ -24,6 +24,7 @@ class AboutDialog(QDialog):
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self.setObjectName("SettingsDialog")
+        self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
         self.setWindowTitle(f"关于 {__app_name__} & 作者信息")
         self.resize(470, 360)
         self.setMinimumSize(430, 320)
