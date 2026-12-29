@@ -30,12 +30,16 @@ Write-Host "[Step 2/3] Ensuring UTF-8 BOM on PaperPulse.iss..." -ForegroundColor
 $rawText = [System.IO.File]::ReadAllText($IssPath, [System.Text.UTF8Encoding]::new($false))
 [System.IO.File]::WriteAllText($IssPath, $rawText, [System.Text.UTF8Encoding]::new($true))
 
-# 4. Compile Inno Setup Installer
-Write-Host "[Step 3/3] Compiling PaperPulse-Setup-1.0.0.exe with Inno Setup..." -ForegroundColor Cyan
-& $Iscc $IssPath
+# 4. Read version from paper_pulse/__init__.py & compile Inno Setup Installer
+$VenvPy = Join-Path $ProjectRoot ".venv\Scripts\python.exe"
+$AppVer = (& $VenvPy -c "from paper_pulse import __version__; print(__version__)").Trim()
+if (-not $AppVer) { $AppVer = "1.0.1" }
+
+Write-Host "[Step 3/3] Compiling PaperPulse-Setup-$AppVer.exe with Inno Setup..." -ForegroundColor Cyan
+& $Iscc "/DMyAppVersion=$AppVer" $IssPath
 if ($LASTEXITCODE -ne 0) { throw "ISCC compilation failed" }
 
-$SetupExe = Join-Path $ProjectRoot "dist\PaperPulse-Setup-1.0.0.exe"
+$SetupExe = Join-Path $ProjectRoot "dist\PaperPulse-Setup-$AppVer.exe"
 if (-not (Test-Path $SetupExe)) {
     throw "Expected installer not found: $SetupExe"
 }

@@ -3,10 +3,11 @@ from __future__ import annotations
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QPoint, Qt, QTimer, QUrl
-from PySide6.QtGui import QCloseEvent, QDesktopServices, QGuiApplication, QMouseEvent
+from PySide6.QtCore import QEvent, QPoint, QRect, Qt, QTimer, QUrl
+from PySide6.QtGui import QCloseEvent, QDesktopServices, QGuiApplication, QMouseEvent, QResizeEvent
 from PySide6.QtWidgets import QApplication, QFileDialog, QLabel, QMessageBox, QPushButton, QSizePolicy, QWidget
 
+from .. import RELEASES_PAGE_URL, __version__
 from ..bibtex import paper_to_bibtex, papers_to_bibtex
 from ..journal_metrics import normalize_issn
 from ..models import (
@@ -22,6 +23,7 @@ from ..models import (
 )
 from ..storage import PaperStorage
 from ..translator import has_chinese, try_expand_search_queries_offline
+from ..updater import ReleaseInfo
 from ..win_desktop import (
     is_autostart_enabled,
     patch_windowposchanging_to_bottom,
@@ -34,10 +36,12 @@ from .paper_card import PaperCard
 from .settings_dialog import SettingsDialog
 from .theme import build_app_icon, build_stylesheet
 from .tray_and_dock import EdgeDockController, TrayController
+from .update_dialog import UpdateCheckWorker, UpdateDialog
 from .workers import AISummaryWorker, AdHocSearchWorker, EnrichExistingWorker, SyncWorker
 
 _MODE_CYCLE = (DESKTOP_MODE_DESKTOP, DESKTOP_MODE_NORMAL, DESKTOP_MODE_TOP)
 _MODE_LABELS = {DESKTOP_MODE_DESKTOP: "📌 贴壁", DESKTOP_MODE_NORMAL: "🪟 常规", DESKTOP_MODE_TOP: "⬆️ 置顶"}
+_RESIZE_MARGIN = 10
 
 
 class PaperPulseWidget(MainWidgetUIMixin, QWidget):
@@ -56,6 +60,9 @@ class PaperPulseWidget(MainWidgetUIMixin, QWidget):
         self._visible_papers: dict[str, Paper] = {}
         self._cards: dict[str, PaperCard] = {}
         self._drag_offset: QPoint | None = None
+        self._resize_edges: Qt.Edge = Qt.Edge(0)
+        self._resize_origin_global: QPoint | None = None
+        self._resize_origin_geo: QRect | None = None
         self._dialog_open = False
         self._quitting = False
         self._sync_worker: SyncWorker | None = None
@@ -64,19 +71,29 @@ class PaperPulseWidget(MainWidgetUIMixin, QWidget):
         self._search_worker: AdHocSearchWorker | None = None
         self._ai_worker: AISummaryWorker | None = None
         self._enrich_worker: EnrichExistingWorker | None = None
+        self._update_worker: UpdateCheckWorker | None = None
+        self._available_release: ReleaseInfo | None = None
 
         self.app_icon = build_app_icon(64)
         self.setWindowTitle("PaperPulse")
         self.setWindowIcon(self.app_icon)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
-        self.setMinimumSize(415, 500)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setMouseTracking(True)
+        self.setMinimumSize(415, 480)
 
         self._build_ui()
+        self.shell.setMouseTracking(True)
+        self.shell.installEventFilter(self)
         self.detail_win = PaperDetailWindow()
         self.dock = EdgeDockController(self, can_auto_hide=self._can_auto_hide, parent=self)
         self.tray = TrayController(self.app_icon, self)
         self.sync_timer = QTimer(self)
         self.sync_timer.timeout.connect(self.trigger_sync)
+        self._save_geo_timer = QTimer(self)
+        self._save_geo_timer.setSingleShot(True)
+        self._save_geo_timer.setInterval(260)
+        self._save_geo_timer.timeout.connect(self._save_geometry)
 
         self._connect_signals()
         self._apply_theme_and_window_mode(initial=True)
@@ -87,6 +104,7 @@ class PaperPulseWidget(MainWidgetUIMixin, QWidget):
         if auto_sync:
             QTimer.singleShot(500, self._trigger_backfill_enrichment)
             QTimer.singleShot(1100, self.trigger_sync)
+            QTimer.singleShot(4500, lambda: self.check_for_updates(silent=True))
 
     def _connect_signals(self) -> None:
         self.mode_btn.clicked.connect(self._cycle_desktop_mode)
@@ -101,6 +119,8 @@ class PaperPulseWidget(MainWidgetUIMixin, QWidget):
         self.live_search_btn.clicked.connect(self._trigger_live_search)
         self.subscribe_query_btn.clicked.connect(self._subscribe_current_adhoc)
         self.exit_search_btn.clicked.connect(self._exit_adhoc_mode)
+        self.view_update_btn.clicked.connect(self._open_update_dialog)
+        self.dismiss_update_btn.clicked.connect(lambda: self.update_banner.setVisible(False))
 
         for src, btn in self.source_buttons.items():
             btn.clicked.connect(lambda _=False, s=src: self._select_source(s))
@@ -121,6 +141,8 @@ class PaperPulseWidget(MainWidgetUIMixin, QWidget):
         self.tray.autostart_toggled.connect(self._toggle_autostart)
         self.tray.settings_requested.connect(lambda: self.open_settings(0))
         self.tray.export_bibtex_requested.connect(lambda: self.export_bibtex(starred_only=True))
+        self.tray.reset_geometry_requested.connect(self.reset_window_geometry)
+        self.tray.check_update_requested.connect(lambda: self.check_for_updates(silent=False))
         self.tray.quit_requested.connect(self.quit_app)
 
     # ------------------------------------------------------------------ Styling & Window Mode
@@ -152,13 +174,37 @@ class PaperPulseWidget(MainWidgetUIMixin, QWidget):
         self._sync_tray_state()
 
     def _restore_geometry(self) -> None:
-        self.resize(self.settings.window_w, self.settings.window_h)
         avail = (self.screen() or QGuiApplication.primaryScreen()).availableGeometry()
-        if self.settings.window_x >= avail.left() - 80 and self.settings.window_y >= avail.top() - 40:
-            self.move(self.settings.window_x, self.settings.window_y)
+        max_w = max(self.minimumWidth(), avail.width() - 12)
+        max_h = max(self.minimumHeight(), avail.height() - 12)
+        w = max(self.minimumWidth(), min(self.settings.window_w, max_w))
+        h = max(self.minimumHeight(), min(self.settings.window_h, max_h))
+        self.resize(w, h)
+        if self.settings.window_x >= avail.left() - 40 and self.settings.window_y >= avail.top() - 20:
+            x = max(avail.left(), min(self.settings.window_x, avail.right() - w + 1))
+            y = max(avail.top(), min(self.settings.window_y, avail.bottom() - h + 1))
+            self.move(x, y)
         else:
-            self.move(avail.right() - self.width() - 16, avail.top() + 32)
+            self.move(avail.right() - w - 16, avail.top() + 32)
         self.dock.snap_to_screen_edge(snap_enabled=self.settings.edge_snap)
+        if (w, h) != (self.settings.window_w, self.settings.window_h):
+            self._save_geometry()
+
+    def reset_window_geometry(self) -> None:
+        avail = (self.screen() or QGuiApplication.primaryScreen()).availableGeometry()
+        w = min(450, max(self.minimumWidth(), avail.width() - 24))
+        h = min(740, max(self.minimumHeight(), avail.height() - 40))
+        self.show()
+        self.dock.expand()
+        self.resize(w, h)
+        self.move(avail.right() - w - 18, avail.top() + 32)
+        self.dock.snap_to_screen_edge(snap_enabled=self.settings.edge_snap)
+        self._save_geometry()
+        if self.settings.desktop_mode == DESKTOP_MODE_DESKTOP:
+            send_window_to_bottom(int(self.winId()))
+        else:
+            self.raise_()
+            self.activateWindow()
 
     def _save_geometry(self) -> None:
         if not self.dock.is_collapsed:
@@ -579,6 +625,7 @@ class PaperPulseWidget(MainWidgetUIMixin, QWidget):
         dlg.setStyleSheet(build_stylesheet(self.settings.theme))
         dlg.export_starred_bibtex_requested.connect(lambda: self.export_bibtex(starred_only=True))
         dlg.clear_cache_requested.connect(self._clear_cache)
+        dlg.check_update_requested.connect(lambda: self.check_for_updates(silent=False))
         accepted = dlg.exec() == SettingsDialog.DialogCode.Accepted
         self._dialog_open = False
         if not accepted:
@@ -637,6 +684,73 @@ class PaperPulseWidget(MainWidgetUIMixin, QWidget):
         self._reload_feed()
         self.status_lbl.setText(f"已清理 {removed} 条未收藏缓存")
 
+    # ------------------------------------------------------------------ Auto Update
+    def check_for_updates(self, *, silent: bool = False) -> None:
+        if self._update_worker and self._update_worker.isRunning():
+            return
+        if not silent:
+            self.status_lbl.setText("正在检查 GitHub 最新版本...")
+        self._update_worker = UpdateCheckWorker(silent=silent, parent=self)
+        self._update_worker.finished_check.connect(self._on_update_checked)
+        self._update_worker.start()
+
+    def _on_update_checked(self, release: object, err: str, silent: bool) -> None:
+        info = release if isinstance(release, ReleaseInfo) else None
+        if err:
+            if not silent:
+                ans = QMessageBox.warning(
+                    self,
+                    "检查更新失败",
+                    f"无法连接 GitHub 获取版本信息：\n{err}\n\n是否直接在浏览器打开 Releases 页面查看？",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No,
+                )
+                if ans == QMessageBox.StandardButton.Yes:
+                    QDesktopServices.openUrl(QUrl(RELEASES_PAGE_URL))
+            return
+
+        if info is None:
+            if not silent:
+                QMessageBox.information(
+                    self,
+                    "检查更新",
+                    f"当前已是最新版本（PaperPulse v{__version__}）。",
+                )
+            return
+
+        self._available_release = info
+        ignored = self.storage.get_meta("ignored_update_version")
+        if silent and ignored == info.version:
+            return
+
+        self.update_banner_lbl.setText(f"🎉 发现新版本 {info.tag_name}")
+        self.update_banner.setVisible(True)
+        if silent:
+            if self.settings.notify_new_papers:
+                self.tray.notify(
+                    f"PaperPulse 发现新版本 {info.tag_name}",
+                    "点击主面板顶部「立即更新」即可一键无损升级。",
+                )
+        else:
+            self._open_update_dialog()
+
+    def _open_update_dialog(self) -> None:
+        if self._available_release is None:
+            self.check_for_updates(silent=False)
+            return
+        self._dialog_open = True
+        self.dock.expand()
+        dlg = UpdateDialog(self._available_release, parent=self)
+        dlg.setStyleSheet(build_stylesheet(self.settings.theme))
+        dlg.ignore_version_requested.connect(self._ignore_update_version)
+        dlg.quit_for_update_requested.connect(self.quit_app)
+        dlg.exec()
+        self._dialog_open = False
+
+    def _ignore_update_version(self, version: str) -> None:
+        self.storage.set_meta("ignored_update_version", version)
+        self.update_banner.setVisible(False)
+
     # ------------------------------------------------------------------ Window & Native Events
     def toggle_visibility(self) -> None:
         if self.isVisible() and not self.dock.is_collapsed:
@@ -677,18 +791,137 @@ class PaperPulseWidget(MainWidgetUIMixin, QWidget):
         self.dock.on_mouse_leave()
         super().leaveEvent(event)
 
+    def _hit_resize_edges(self, local_pos: QPoint) -> Qt.Edge:
+        edges = Qt.Edge(0)
+        if local_pos.x() <= _RESIZE_MARGIN:
+            edges |= Qt.Edge.LeftEdge
+        elif local_pos.x() >= self.width() - _RESIZE_MARGIN:
+            edges |= Qt.Edge.RightEdge
+        if local_pos.y() <= _RESIZE_MARGIN:
+            edges |= Qt.Edge.TopEdge
+        elif local_pos.y() >= self.height() - _RESIZE_MARGIN:
+            edges |= Qt.Edge.BottomEdge
+        return edges
+
+    def _update_resize_cursor(self, edges: Qt.Edge) -> None:
+        left = bool(edges & Qt.Edge.LeftEdge)
+        right = bool(edges & Qt.Edge.RightEdge)
+        top = bool(edges & Qt.Edge.TopEdge)
+        bottom = bool(edges & Qt.Edge.BottomEdge)
+        if (left and top) or (right and bottom):
+            self.setCursor(Qt.CursorShape.SizeFDiagCursor)
+        elif (right and top) or (left and bottom):
+            self.setCursor(Qt.CursorShape.SizeBDiagCursor)
+        elif left or right:
+            self.setCursor(Qt.CursorShape.SizeHorCursor)
+        elif top or bottom:
+            self.setCursor(Qt.CursorShape.SizeVerCursor)
+        else:
+            self.unsetCursor()
+
+    def _begin_edge_resize(self, edges: Qt.Edge, global_pos: QPoint) -> None:
+        self._resize_edges = edges
+        self._resize_origin_global = global_pos
+        self._resize_origin_geo = self.geometry()
+        self._drag_offset = None
+        self.dock.cancel_pending_hide()
+
+    def _apply_edge_resize(self, global_pos: QPoint) -> None:
+        if not self._resize_edges or self._resize_origin_global is None or self._resize_origin_geo is None:
+            return
+        delta = global_pos - self._resize_origin_global
+        geo = QRect(self._resize_origin_geo)
+        avail = (self.screen() or QGuiApplication.primaryScreen()).availableGeometry()
+        min_w, min_h = self.minimumWidth(), self.minimumHeight()
+        max_w = max(min_w, avail.width() - 8)
+        max_h = max(min_h, avail.height() - 8)
+
+        if self._resize_edges & Qt.Edge.LeftEdge:
+            new_left = min(geo.right() - min_w + 1, max(geo.right() - max_w + 1, geo.left() + delta.x()))
+            geo.setLeft(new_left)
+        elif self._resize_edges & Qt.Edge.RightEdge:
+            new_w = max(min_w, min(max_w, geo.width() + delta.x()))
+            geo.setWidth(new_w)
+
+        if self._resize_edges & Qt.Edge.TopEdge:
+            new_top = min(geo.bottom() - min_h + 1, max(avail.top(), geo.top() + delta.y()))
+            if geo.bottom() - new_top + 1 > max_h:
+                new_top = geo.bottom() - max_h + 1
+            geo.setTop(new_top)
+        elif self._resize_edges & Qt.Edge.BottomEdge:
+            max_bottom = min(avail.bottom(), geo.top() + max_h - 1)
+            new_bottom = max(geo.top() + min_h - 1, min(max_bottom, geo.bottom() + delta.y()))
+            geo.setBottom(new_bottom)
+
+        self.setGeometry(geo)
+
+    def _finish_edge_resize(self) -> None:
+        self._resize_edges = Qt.Edge(0)
+        self._resize_origin_global = None
+        self._resize_origin_geo = None
+        self.unsetCursor()
+        self.dock.snap_to_screen_edge(snap_enabled=self.settings.edge_snap)
+        self._save_geometry()
+
+    def event(self, event: QEvent) -> bool:
+        if event.type() == QEvent.Type.HoverMove and not self._resize_edges and self._drag_offset is None:
+            pos = event.position().toPoint()  # type: ignore[attr-defined]
+            self._update_resize_cursor(self._hit_resize_edges(pos))
+        elif event.type() == QEvent.Type.HoverLeave and not self._resize_edges:
+            self.unsetCursor()
+        return super().event(event)
+
+    def eventFilter(self, obj, event: QEvent) -> bool:
+        if obj is self.shell:
+            etype = event.type()
+            if etype == QEvent.Type.MouseButtonPress and isinstance(event, QMouseEvent):
+                if event.button() == Qt.MouseButton.LeftButton:
+                    local_pos = self.mapFromGlobal(event.globalPosition().toPoint())
+                    edges = self._hit_resize_edges(local_pos)
+                    if edges:
+                        self._begin_edge_resize(edges, event.globalPosition().toPoint())
+                        return True
+            elif etype == QEvent.Type.MouseMove and isinstance(event, QMouseEvent):
+                if self._resize_edges and event.buttons() & Qt.MouseButton.LeftButton:
+                    self._apply_edge_resize(event.globalPosition().toPoint())
+                    return True
+            elif etype == QEvent.Type.MouseButtonRelease and isinstance(event, QMouseEvent):
+                if self._resize_edges:
+                    self._finish_edge_resize()
+                    return True
+        return super().eventFilter(obj, event)
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        super().resizeEvent(event)
+        if not self._quitting and self.isVisible():
+            self._save_geo_timer.start()
+
     def mousePressEvent(self, event: QMouseEvent) -> None:
-        if event.button() == Qt.MouseButton.LeftButton and event.position().y() <= 46:
-            self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
-            self.dock.cancel_pending_hide()
+        if event.button() == Qt.MouseButton.LeftButton:
+            edges = self._hit_resize_edges(event.position().toPoint())
+            if edges:
+                self._begin_edge_resize(edges, event.globalPosition().toPoint())
+                event.accept()
+                return
+            if event.position().y() <= 46:
+                self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+                self.dock.cancel_pending_hide()
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        if self._resize_edges and event.buttons() & Qt.MouseButton.LeftButton:
+            self._apply_edge_resize(event.globalPosition().toPoint())
+            event.accept()
+            return
         if self._drag_offset is not None and event.buttons() & Qt.MouseButton.LeftButton:
             self.move(event.globalPosition().toPoint() - self._drag_offset)
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        if self._resize_edges:
+            self._finish_edge_resize()
+            event.accept()
+            return
         if self._drag_offset is not None:
             self._drag_offset = None
             self.dock.snap_to_screen_edge(snap_enabled=self.settings.edge_snap)

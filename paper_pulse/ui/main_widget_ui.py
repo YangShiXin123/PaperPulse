@@ -38,6 +38,7 @@ class MainWidgetUIMixin:
         shell_layout.addLayout(self._build_topic_strip())
         shell_layout.addLayout(self._build_search_row())
         shell_layout.addWidget(self._build_search_banner())
+        shell_layout.addWidget(self._build_update_banner())
         shell_layout.addLayout(self._build_filter_row())
         shell_layout.addWidget(self._build_feed_area(), 1)
         shell_layout.addWidget(self._build_divider())
@@ -164,6 +165,28 @@ class MainWidgetUIMixin:
         row.addWidget(self.exit_search_btn)
         return self.search_banner
 
+    def _build_update_banner(self) -> QFrame:
+        self.update_banner = QFrame()
+        self.update_banner.setObjectName("SearchBanner")
+        self.update_banner.setVisible(False)
+        row = QHBoxLayout(self.update_banner)
+        row.setContentsMargins(9, 5, 9, 5)
+        row.setSpacing(6)
+
+        self.update_banner_lbl = QLabel("")
+        self.update_banner_lbl.setStyleSheet("font-size: 11.5px; font-weight: 600;")
+        row.addWidget(self.update_banner_lbl, 1)
+
+        self.view_update_btn = QPushButton("立即更新")
+        self.view_update_btn.setObjectName("PrimaryBtn")
+        row.addWidget(self.view_update_btn)
+
+        self.dismiss_update_btn = QPushButton("✕")
+        self.dismiss_update_btn.setObjectName("IconBtn")
+        self.dismiss_update_btn.setToolTip("本次暂不提示")
+        row.addWidget(self.dismiss_update_btn)
+        return self.update_banner
+
     def _build_filter_row(self) -> QVBoxLayout:
         box = QVBoxLayout()
         box.setContentsMargins(0, 0, 0, 0)
@@ -232,11 +255,13 @@ class MainWidgetUIMixin:
     def _build_feed_area(self) -> QScrollArea:
         self.scroll_area = QScrollArea()
         self.scroll_area.setWidgetResizable(True)
+        self.scroll_area.setMinimumWidth(0)
         self.scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
 
         self.cards_container = QWidget()
+        self.cards_container.setMinimumWidth(0)
         self.cards_layout = QVBoxLayout(self.cards_container)
-        self.cards_layout.setContentsMargins(0, 2, 2, 2)
+        self.cards_layout.setContentsMargins(0, 2, 4, 2)
         self.cards_layout.setSpacing(7)
         self.cards_layout.addStretch(1)
         self.scroll_area.setWidget(self.cards_container)
@@ -249,7 +274,8 @@ class MainWidgetUIMixin:
 
         self.status_lbl = QLabel("准备就绪")
         self.status_lbl.setObjectName("MutedLabel")
-        self.status_lbl.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        self.status_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.status_lbl.setMinimumWidth(0)
         row.addWidget(self.status_lbl, 1)
 
         self.export_bib_btn = QPushButton("导出 .bib")

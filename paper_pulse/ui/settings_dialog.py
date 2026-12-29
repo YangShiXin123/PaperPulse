@@ -27,6 +27,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .. import __version__
 from ..ai_service import test_ai_connection
 from ..journal_metrics import get_journal_metrics_service, parse_issns
 from ..models import (
@@ -97,6 +98,7 @@ class QueryTranslateWorker(QThread):
 class SettingsDialog(QDialog):
     export_starred_bibtex_requested = Signal()
     clear_cache_requested = Signal()
+    check_update_requested = Signal()
 
     def __init__(
         self,
@@ -771,6 +773,11 @@ class SettingsDialog(QDialog):
         clear_btn.setObjectName("SecondaryBtn")
         clear_btn.clicked.connect(self._confirm_clear_cache)
         maint_row.addWidget(clear_btn)
+
+        self.check_update_btn = QPushButton(f"⬆️ 检查更新 (v{__version__})")
+        self.check_update_btn.setObjectName("SecondaryBtn")
+        self.check_update_btn.clicked.connect(self.check_update_requested.emit)
+        maint_row.addWidget(self.check_update_btn)
         maint_row.addStretch(1)
         layout.addLayout(maint_row)
         return page

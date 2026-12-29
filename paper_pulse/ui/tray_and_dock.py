@@ -157,6 +157,8 @@ class TrayController(QObject):
     autostart_toggled = Signal(bool)
     settings_requested = Signal()
     export_bibtex_requested = Signal()
+    reset_geometry_requested = Signal()
+    check_update_requested = Signal()
     quit_requested = Signal()
 
     def __init__(self, icon: QIcon, parent=None) -> None:
@@ -205,6 +207,12 @@ class TrayController(QObject):
 
         self.export_action = self.menu.addAction("📤 导出收藏 BibTeX...")
         self.export_action.triggered.connect(self.export_bibtex_requested.emit)
+
+        self.reset_geo_action = self.menu.addAction("🔄 重置窗口大小与位置")
+        self.reset_geo_action.triggered.connect(self.reset_geometry_requested.emit)
+
+        self.check_update_action = self.menu.addAction("⬆️ 检查软件更新...")
+        self.check_update_action.triggered.connect(self.check_update_requested.emit)
 
         self.menu.addSeparator()
 

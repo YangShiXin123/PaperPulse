@@ -548,3 +548,44 @@ def test_editable_english_query_translation_storage_and_fetch(tmp_path: Path, mo
         "multiplex immunohistochemistry",
         "mIHC",
     }
+
+
+def test_updater_version_comparison_and_release_parsing() -> None:
+    from paper_pulse.updater import is_newer_version, parse_release_payload, parse_version
+
+    assert parse_version("v1.0.1") == (1, 0, 1)
+    assert is_newer_version("v1.0.1", "1.0.0") is True
+    assert is_newer_version("v1.0.10", "1.0.2") is True
+    assert is_newer_version("v1.0.1", "1.0.1") is False
+    assert is_newer_version("v0.9.9", "1.0.0") is False
+
+    payload = {
+        "tag_name": "v1.2.0",
+        "name": "PaperPulse v1.2.0",
+        "body": "### 新特性\n- 自动更新",
+        "html_url": "https://github.com/YangShiXin123/PaperPulse/releases/tag/v1.2.0",
+        "draft": False,
+        "prerelease": False,
+        "assets": [
+            {
+                "name": "PaperPulse-Manual-CN.html",
+                "browser_download_url": "https://example.com/manual.html",
+                "size": 1000,
+            },
+            {
+                "name": "PaperPulse-Setup-1.2.0.exe",
+                "browser_download_url": "https://example.com/PaperPulse-Setup-1.2.0.exe",
+                "size": 38000000,
+                "digest": "sha256:abcdef1234567890",
+            },
+        ],
+    }
+    rel = parse_release_payload(payload, current_version="1.0.1")
+    assert rel is not None
+    assert rel.version == "1.2.0"
+    assert rel.installer_name == "PaperPulse-Setup-1.2.0.exe"
+    assert rel.sha256 == "abcdef1234567890"
+
+    assert parse_release_payload(payload, current_version="1.2.0") is None
+    assert parse_release_payload({**payload, "draft": True}, current_version="1.0.0") is None
+    assert parse_release_payload({**payload, "prerelease": True}, current_version="1.0.0") is None

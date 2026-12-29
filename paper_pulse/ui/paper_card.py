@@ -35,7 +35,8 @@ class PaperCard(QFrame):
         self.setObjectName("PaperCard")
         self.setProperty("selected", selected)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Minimum)
+        self.setMinimumWidth(0)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(11, 9, 11, 9)
@@ -133,12 +134,14 @@ class PaperCard(QFrame):
             self.title_zh_lbl.setObjectName("CardTitle")
             self.title_zh_lbl.setProperty("read", paper.is_read)
             self.title_zh_lbl.setWordWrap(True)
+            self.title_zh_lbl.setMinimumWidth(0)
             layout.addWidget(self.title_zh_lbl)
 
         self.title_lbl = QLabel(paper.title)
         self.title_lbl.setObjectName("CardTitleZh" if has_zh else "CardTitle")
         self.title_lbl.setProperty("read", paper.is_read)
         self.title_lbl.setWordWrap(True)
+        self.title_lbl.setMinimumWidth(0)
         layout.addWidget(self.title_lbl)
 
         # Row 3: Venue / Journal only (authors omitted for cleaner cards)
@@ -146,6 +149,7 @@ class PaperCard(QFrame):
             meta_lbl = QLabel(paper.venue)
             meta_lbl.setObjectName("CardMeta")
             meta_lbl.setWordWrap(True)
+            meta_lbl.setMinimumWidth(0)
             layout.addWidget(meta_lbl)
 
         # Optional Row 4: AI cached badge
