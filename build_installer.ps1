@@ -32,7 +32,7 @@ $rawText = [System.IO.File]::ReadAllText($IssPath, [System.Text.UTF8Encoding]::n
 
 # 4. Read version from paper_pulse/__init__.py & compile Inno Setup Installer
 $VenvPy = Join-Path $ProjectRoot ".venv\Scripts\python.exe"
-$AppVer = (& $VenvPy -c "from paper_pulse import __version__; print(__version__)").Trim()
+$AppVer = (& $VenvPy -c "import sys; sys.path.insert(0, r'$ProjectRoot'); from paper_pulse import __version__; print(__version__)").Trim()
 if (-not $AppVer) { $AppVer = "1.0.1" }
 
 Write-Host "[Step 3/3] Compiling PaperPulse-Setup-$AppVer.exe with Inno Setup..." -ForegroundColor Cyan

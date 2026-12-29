@@ -120,9 +120,9 @@ def download_installer(
     progress_cb: Callable[[int, int], None] | None = None,
     cancel_flag: Callable[[], bool] | None = None,
     expected_sha256: str = "",
-    timeout: float = 60.0,
+    timeout: float = 90.0,
 ) -> Path:
-    """Download the installer executable to temp directory with progress and optional SHA-256 check."""
+    """Download the installer executable to temp directory with resume retry and SHA-256 check."""
     safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", filename or "PaperPulse-Setup.exe")
     dl_dir = Path(tempfile.gettempdir()) / "PaperPulseUpdates"
     dl_dir.mkdir(parents=True, exist_ok=True)
@@ -130,26 +130,50 @@ def download_installer(
     part = dl_dir / f"{safe_name}.part"
     part.unlink(missing_ok=True)
 
-    hasher = hashlib.sha256()
+    http_timeout = httpx.Timeout(connect=25.0, read=timeout, write=30.0, pool=15.0)
     downloaded = 0
+    total = 0
 
-    with httpx.Client(timeout=timeout, follow_redirects=True) as client:
-        with client.stream("GET", url, headers={"User-Agent": f"PaperPulse/{__version__}"}) as resp:
-            resp.raise_for_status()
-            total = int(resp.headers.get("Content-Length") or 0)
-            with part.open("wb") as fh:
-                for chunk in resp.iter_bytes(chunk_size=65536):
-                    if cancel_flag and cancel_flag():
-                        raise RuntimeError("已取消下载")
-                    if not chunk:
-                        continue
-                    fh.write(chunk)
-                    hasher.update(chunk)
-                    downloaded += len(chunk)
-                    if progress_cb:
-                        progress_cb(downloaded, total)
+    with httpx.Client(timeout=http_timeout, follow_redirects=True) as client:
+        for attempt in range(3):
+            headers = {"User-Agent": f"PaperPulse/{__version__}"}
+            mode = "wb"
+            if downloaded > 0:
+                headers["Range"] = f"bytes={downloaded}-"
+                mode = "ab"
+            try:
+                with client.stream("GET", url, headers=headers) as resp:
+                    if downloaded > 0 and resp.status_code == 200:
+                        # Server ignored Range; restart cleanly from 0
+                        downloaded = 0
+                        mode = "wb"
+                    resp.raise_for_status()
+                    clen = int(resp.headers.get("Content-Length") or 0)
+                    if resp.status_code == 206 and clen > 0:
+                        total = downloaded + clen
+                    elif clen > 0:
+                        total = clen
+                    with part.open(mode) as fh:
+                        for chunk in resp.iter_bytes(chunk_size=65536):
+                            if cancel_flag and cancel_flag():
+                                raise RuntimeError("已取消下载")
+                            if not chunk:
+                                continue
+                            fh.write(chunk)
+                            downloaded += len(chunk)
+                            if progress_cb:
+                                progress_cb(downloaded, total)
+                break
+            except (httpx.TimeoutException, httpx.TransportError):
+                if attempt == 2:
+                    raise
+                continue
 
     if expected_sha256:
+        hasher = hashlib.sha256()
+        with part.open("rb") as fh:
+            for block in iter(lambda: fh.read(262144), b""):
+                hasher.update(block)
         actual = hasher.hexdigest().lower()
         if actual != expected_sha256.lower():
             part.unlink(missing_ok=True)
