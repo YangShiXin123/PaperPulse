@@ -125,6 +125,7 @@ class MainWidgetUIMixin:
         self.add_topic_btn = QPushButton("＋")
         self.add_topic_btn.setObjectName("IconBtn")
         self.add_topic_btn.setFixedSize(28, 28)
+        self.add_topic_btn.setStyleSheet("padding: 0px; font-size: 14px; font-weight: 700;")
         self.add_topic_btn.setToolTip("管理或新增研究方向订阅")
         strip_row.addWidget(self.add_topic_btn, 0, Qt.AlignmentFlag.AlignVCenter)
         return strip_row
@@ -134,6 +135,7 @@ class MainWidgetUIMixin:
         row.setSpacing(6)
 
         self.search_input = QLineEdit()
+        self.search_input.setObjectName("SearchInput")
         self.search_input.setPlaceholderText("筛选本地，或输入中英文关键词(、/,分隔) / ISSN / RSS 回车即搜...")
         self.search_input.setClearButtonEnabled(True)
         row.addWidget(self.search_input, 1)
@@ -274,8 +276,8 @@ class MainWidgetUIMixin:
         self.cards_container = QWidget()
         self.cards_container.setMinimumWidth(0)
         self.cards_layout = QVBoxLayout(self.cards_container)
-        self.cards_layout.setContentsMargins(0, 2, 4, 2)
-        self.cards_layout.setSpacing(7)
+        self.cards_layout.setContentsMargins(0, 3, 4, 3)
+        self.cards_layout.setSpacing(8)
         self.cards_layout.addStretch(1)
         self.scroll_area.setWidget(self.cards_container)
         return self.scroll_area

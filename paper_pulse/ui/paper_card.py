@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QMouseEvent
+from PySide6.QtCore import QRectF, Qt, Signal
+from PySide6.QtGui import QColor, QMouseEvent, QPainter, QPainterPath
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -12,7 +12,11 @@ from PySide6.QtWidgets import (
 )
 
 from ..models import Paper, SOURCE_LABELS
-from .theme import SOURCE_BADGE_STYLES, build_journal_badge_specs
+from .theme import (
+    build_journal_badge_specs,
+    get_source_badge_style,
+    get_theme_palette,
+)
 
 
 class PaperCard(QFrame):
@@ -28,19 +32,23 @@ class PaperCard(QFrame):
         *,
         selected: bool = False,
         bilingual_titles: bool = True,
+        theme: str = "dark",
         parent=None,
     ) -> None:
         super().__init__(parent)
         self.paper = paper
+        pal = get_theme_palette(theme)
+        self._accent_color = QColor(pal["accent"])
         self.setObjectName("PaperCard")
         self.setProperty("selected", selected)
+        self.setProperty("unread", not paper.is_read)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Minimum)
         self.setMinimumWidth(0)
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(11, 9, 11, 9)
-        layout.setSpacing(5)
+        layout.setContentsMargins(16 if not paper.is_read else 12, 10, 12, 10)
+        layout.setSpacing(6)
 
         # Row 1: status dot + source pills + date + citations + quick actions
         top_row = QHBoxLayout()
@@ -49,17 +57,17 @@ class PaperCard(QFrame):
         if paper.is_new and not paper.is_read:
             new_badge = QLabel("NEW")
             new_badge.setStyleSheet(
-                "background-color: #2563EB; color: #FFFFFF; font-size: 9.5px; "
-                "font-weight: 700; padding: 1px 5px; border-radius: 5px;"
+                f"background-color: {pal['accent']}; color: {pal['pill_active_fg']}; "
+                "font-size: 9.5px; font-weight: 700; padding: 1px 6px; border-radius: 5px;"
             )
             top_row.addWidget(new_badge)
         elif not paper.is_read:
             dot = QLabel("●")
-            dot.setStyleSheet("color: #3B82F6; font-size: 9px;")
+            dot.setStyleSheet(f"color: {pal['accent']}; font-size: 8.5px;")
             top_row.addWidget(dot)
 
         for src in paper.sources[:3]:
-            fg, bg = SOURCE_BADGE_STYLES.get(src, ("#94A3B8", "rgba(148,163,184,32)"))
+            fg, bg = get_source_badge_style(src, theme)
             badge = QLabel(SOURCE_LABELS.get(src, src))
             badge.setStyleSheet(
                 f"color: {fg}; background-color: {bg}; font-size: 10px; "
@@ -75,7 +83,7 @@ class PaperCard(QFrame):
         if paper.citation_count > 0:
             cite_lbl = QLabel(f"✦ {paper.citation_count}")
             cite_lbl.setStyleSheet(
-                "color: #F59E0B; font-size: 10.5px; font-weight: 600;"
+                f"color: {pal['cite_accent']}; font-size: 10.5px; font-weight: 600;"
             )
             cite_lbl.setToolTip(f"引用次数: {paper.citation_count}")
             top_row.addWidget(cite_lbl)
@@ -112,7 +120,7 @@ class PaperCard(QFrame):
         layout.addLayout(top_row)
 
         # Row 1.5: Journal IF / JCR / XinRui badges (only shown when journal matched)
-        metric_specs = build_journal_badge_specs(paper)
+        metric_specs = build_journal_badge_specs(paper, theme=theme)
         if metric_specs:
             metrics_row = QHBoxLayout()
             metrics_row.setSpacing(5)
@@ -121,7 +129,7 @@ class PaperCard(QFrame):
                 pill.setToolTip(tip)
                 pill.setStyleSheet(
                     f"color: {fg}; background-color: {bg}; font-size: 10px; "
-                    "font-weight: 700; padding: 1px 6px; border-radius: 6px;"
+                    "font-weight: 700; padding: 2px 7px; border-radius: 6px;"
                 )
                 metrics_row.addWidget(pill)
             metrics_row.addStretch(1)
@@ -156,7 +164,7 @@ class PaperCard(QFrame):
         if paper.ai_summary:
             ai_tag = QLabel("✨ 已生成 AI 中文速读")
             ai_tag.setStyleSheet(
-                "color: #A78BFA; font-size: 10.5px; font-weight: 600;"
+                f"color: {pal['ai_accent']}; font-size: 10.5px; font-weight: 600;"
             )
             layout.addWidget(ai_tag)
 
@@ -167,6 +175,17 @@ class PaperCard(QFrame):
         self.setProperty("selected", selected)
         self.style().unpolish(self)
         self.style().polish(self)
+
+    def paintEvent(self, event) -> None:
+        super().paintEvent(event)
+        if not self.paper.is_read:
+            painter = QPainter(self)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            path = QPainterPath()
+            bar_h = max(16.0, float(self.height()) - 20.0)
+            path.addRoundedRect(QRectF(6.0, 10.0, 3.0, bar_h), 1.5, 1.5)
+            painter.fillPath(path, self._accent_color)
+            painter.end()
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton:

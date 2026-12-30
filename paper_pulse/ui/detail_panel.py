@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import html
+
 from PySide6.QtCore import QPoint, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QGuiApplication, QMouseEvent
 from PySide6.QtWidgets import (
@@ -15,7 +17,12 @@ from PySide6.QtWidgets import (
 
 from ..bibtex import paper_to_bibtex
 from ..models import Paper, SOURCE_LABELS
-from .theme import SOURCE_BADGE_STYLES, build_journal_badge_specs
+from ..translator import has_chinese
+from .theme import (
+    build_journal_badge_specs,
+    get_source_badge_style,
+    get_theme_palette,
+)
 
 
 class PaperDetailWindow(QWidget):
@@ -34,6 +41,7 @@ class PaperDetailWindow(QWidget):
         self._ai_configured = False
         self._bib_visible = False
         self._abs_showing_zh = False
+        self._theme = "dark"
 
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
@@ -52,8 +60,8 @@ class PaperDetailWindow(QWidget):
         root_layout.addWidget(self.shell)
 
         shell_layout = QVBoxLayout(self.shell)
-        shell_layout.setContentsMargins(14, 12, 14, 10)
-        shell_layout.setSpacing(10)
+        shell_layout.setContentsMargins(16, 14, 16, 11)
+        shell_layout.setSpacing(11)
 
         # Header (draggable)
         self.header_bar = QFrame()
@@ -144,18 +152,18 @@ class PaperDetailWindow(QWidget):
         abs_box = QFrame()
         abs_box.setObjectName("AbstractBox")
         abs_layout = QVBoxLayout(abs_box)
-        abs_layout.setContentsMargins(10, 9, 10, 9)
-        abs_layout.setSpacing(5)
+        abs_layout.setContentsMargins(12, 10, 12, 10)
+        abs_layout.setSpacing(6)
 
         abs_header = QHBoxLayout()
-        abs_title = QLabel("📄 原文摘要 (Abstract)")
-        abs_title.setStyleSheet("font-size: 12px; font-weight: 700;")
-        abs_header.addWidget(abs_title)
+        self.abs_title_label = QLabel("📄 原文摘要 (Abstract)")
+        self.abs_title_label.setStyleSheet("font-size: 12.5px; font-weight: 700;")
+        abs_header.addWidget(self.abs_title_label)
         abs_header.addStretch(1)
 
-        self.translate_abs_btn = QPushButton("🌐 译为中文")
+        self.translate_abs_btn = QPushButton("🌐 查看中文")
         self.translate_abs_btn.setObjectName("IconBtn")
-        self.translate_abs_btn.setToolTip("免 API Key 免费翻译英文摘要并缓存到本地")
+        self.translate_abs_btn.setToolTip("默认自动免 Key 翻译为中文摘要并缓存到本地，点击可在中/英文间切换")
         self.translate_abs_btn.clicked.connect(self._on_translate_abstract_clicked)
         abs_header.addWidget(self.translate_abs_btn)
 
@@ -174,13 +182,13 @@ class PaperDetailWindow(QWidget):
         ai_box = QFrame()
         ai_box.setObjectName("AIBox")
         ai_layout = QVBoxLayout(ai_box)
-        ai_layout.setContentsMargins(10, 9, 10, 9)
+        ai_layout.setContentsMargins(12, 10, 12, 10)
         ai_layout.setSpacing(6)
 
         ai_header = QHBoxLayout()
-        ai_title = QLabel("✨ AI 中文翻译与要点提炼")
-        ai_title.setStyleSheet("font-size: 12.5px; font-weight: 700; color: #A78BFA;")
-        ai_header.addWidget(ai_title)
+        self.ai_title_label = QLabel("✨ AI 中文翻译与要点提炼")
+        self.ai_title_label.setStyleSheet("font-size: 12.5px; font-weight: 700; color: #A78BFA;")
+        ai_header.addWidget(self.ai_title_label)
         ai_header.addStretch(1)
 
         self.ai_config_btn = QPushButton("配置 API")
@@ -220,33 +228,42 @@ class PaperDetailWindow(QWidget):
         if self._paper and not self._paper.ai_summary:
             self._render_ai_placeholder()
 
-    def show_paper(self, paper: Paper, *, ai_configured: bool, anchor_widget: QWidget | None = None) -> None:
-        self._paper = paper
-        self._ai_configured = ai_configured
-        self._bib_visible = False
-        self.bib_toggle_btn.setText("预览 BibTeX")
-        self.status_hint.setText("拖动顶部栏可移动此速读卡片")
+    def set_theme(self, theme: str) -> None:
+        self._theme = theme
+        pal = get_theme_palette(theme)
+        self.ai_title_label.setStyleSheet(
+            f"font-size: 12.5px; font-weight: 700; color: {pal['ai_accent']};"
+        )
+        doc_css = (
+            f"body, p, li {{ line-height: 145%; color: {pal['text']}; }} "
+            f"a {{ color: {pal['accent']}; text-decoration: none; }}"
+        )
+        self.abstract_browser.document().setDefaultStyleSheet(doc_css)
+        self.ai_browser.document().setDefaultStyleSheet(doc_css)
+        if self._paper is not None:
+            self._rebuild_badges(self._paper)
+            if not self._bib_visible:
+                self._render_abstract_view()
 
-        # Rebuild source badges
+    def _rebuild_badges(self, paper: Paper) -> None:
         while self.badges_layout.count():
             item = self.badges_layout.takeAt(0)
             if item.widget():
                 item.widget().deleteLater()
         for src in paper.sources:
-            fg, bg = SOURCE_BADGE_STYLES.get(src, ("#94A3B8", "rgba(148,163,184,32)"))
+            fg, bg = get_source_badge_style(src, self._theme)
             badge = QLabel(SOURCE_LABELS.get(src, src))
             badge.setStyleSheet(
                 f"color: {fg}; background-color: {bg}; font-size: 10.5px; "
-                "font-weight: 600; padding: 2px 7px; border-radius: 6px;"
+                "font-weight: 600; padding: 2px 8px; border-radius: 6px;"
             )
             self.badges_layout.addWidget(badge)
 
-        # Rebuild journal metric badges (IF / JCR / XinRui)
         while self.journal_metrics_layout.count():
             item = self.journal_metrics_layout.takeAt(0)
             if item.widget():
                 item.widget().deleteLater()
-        metric_specs = build_journal_badge_specs(paper)
+        metric_specs = build_journal_badge_specs(paper, theme=self._theme)
         if metric_specs:
             for label_text, fg, bg, tip in metric_specs:
                 pill = QLabel(label_text)
@@ -264,6 +281,22 @@ class PaperDetailWindow(QWidget):
             self.journal_metrics_bar.setVisible(True)
         else:
             self.journal_metrics_bar.setVisible(False)
+
+    def show_paper(
+        self,
+        paper: Paper,
+        *,
+        ai_configured: bool,
+        anchor_widget: QWidget | None = None,
+        auto_translate_zh: bool = True,
+    ) -> None:
+        self._paper = paper
+        self._ai_configured = ai_configured
+        self._bib_visible = False
+        self.bib_toggle_btn.setText("预览 BibTeX")
+        self.status_hint.setText("拖动顶部栏可移动此速读卡片")
+
+        self._rebuild_badges(paper)
 
         meta_date = paper.published_date or "日期未知"
         if paper.citation_count > 0:
@@ -297,8 +330,27 @@ class PaperDetailWindow(QWidget):
         self.star_btn.setText("★ 已收藏" if paper.is_starred else "☆ 收藏")
         self.read_btn.setText("标为未读" if paper.is_read else "标为已读")
 
-        self._abs_showing_zh = bool(paper.abstract_zh)
-        self.translate_abs_btn.setEnabled(bool(paper.abstract))
+        raw_abs = (paper.abstract or "").strip()
+        already_zh_src = bool(raw_abs and has_chinese(raw_abs))
+        need_auto_translate = False
+
+        if paper.abstract_zh:
+            self._abs_showing_zh = True
+            self.translate_abs_btn.setVisible(True)
+            self.translate_abs_btn.setEnabled(True)
+        elif already_zh_src:
+            self._abs_showing_zh = False
+            self.translate_abs_btn.setVisible(False)
+        elif raw_abs:
+            self._abs_showing_zh = False
+            self.translate_abs_btn.setVisible(True)
+            self.translate_abs_btn.setEnabled(True)
+            need_auto_translate = bool(auto_translate_zh)
+        else:
+            self._abs_showing_zh = False
+            self.translate_abs_btn.setVisible(True)
+            self.translate_abs_btn.setEnabled(False)
+
         self._render_abstract_view()
 
         if paper.ai_summary:
@@ -313,6 +365,10 @@ class PaperDetailWindow(QWidget):
 
         self.show()
         self.raise_()
+
+        if need_auto_translate:
+            self.set_abstract_translating(paper.paper_id)
+            self.abstract_translate_requested.emit(paper.paper_id)
 
     def _render_ai_placeholder(self) -> None:
         self.ai_run_btn.setText("生成速读")
@@ -348,15 +404,23 @@ class PaperDetailWindow(QWidget):
     def _render_abstract_view(self) -> None:
         if not self._paper:
             return
+        pal = get_theme_palette(self._theme)
         if self._abs_showing_zh and self._paper.abstract_zh:
-            self.abstract_browser.setPlainText(self._paper.abstract_zh)
+            body_html = html.escape(self._paper.abstract_zh).replace("\n", "<br/>")
+            self.abstract_browser.setHtml(
+                f"<div style='line-height: 148%; color: {pal['text']};'>{body_html}</div>"
+            )
+            self.abs_title_label.setText("📄 中文摘要 (Abstract)")
             self.translate_abs_btn.setText("查看英文")
         else:
             self._abs_showing_zh = False
-            self.abstract_browser.setPlainText(
-                self._paper.abstract or "该文献暂未返回摘要内容，可点击上方「原文」查看。"
+            raw = self._paper.abstract or "该文献暂未返回摘要内容，可点击上方「原文」查看。"
+            body_html = html.escape(raw).replace("\n", "<br/>")
+            self.abstract_browser.setHtml(
+                f"<div style='line-height: 140%; color: {pal['text']};'>{body_html}</div>"
             )
-            self.translate_abs_btn.setText("🌐 查看中文" if self._paper.abstract_zh else "🌐 译为中文")
+            self.abs_title_label.setText("📄 原文摘要 (Abstract)")
+            self.translate_abs_btn.setText("🌐 查看中文")
 
     def _on_translate_abstract_clicked(self) -> None:
         if not self._paper or not self._paper.abstract:
@@ -374,7 +438,7 @@ class PaperDetailWindow(QWidget):
         if self._paper and self._paper.paper_id == paper_id:
             self.translate_abs_btn.setEnabled(False)
             self.translate_abs_btn.setText("翻译中...")
-            self.status_hint.setText("正在免费翻译英文摘要，请稍候...")
+            self.status_hint.setText("正在自动免费翻译中文摘要，请稍候...")
 
     def set_abstract_zh_result(self, paper_id: str, abstract_zh: str) -> None:
         if self._paper and self._paper.paper_id == paper_id:
@@ -383,13 +447,13 @@ class PaperDetailWindow(QWidget):
             self.translate_abs_btn.setEnabled(True)
             if not self._bib_visible:
                 self._render_abstract_view()
-            self.status_hint.setText("✓ 中文摘要已生成并缓存到本地")
+            self.status_hint.setText("✓ 中文摘要已生成并缓存到本地（点「查看英文」可切回原文）")
 
     def set_abstract_zh_error(self, paper_id: str, error_msg: str) -> None:
         if self._paper and self._paper.paper_id == paper_id:
             self.translate_abs_btn.setEnabled(True)
-            self.translate_abs_btn.setText("🌐 重试翻译")
-            self.status_hint.setText(f"摘要翻译失败：{error_msg[:60]}")
+            self.translate_abs_btn.setText("🌐 查看中文")
+            self.status_hint.setText(f"自动翻译暂不可用，可点击「查看中文」重试：{error_msg[:48]}")
 
     def _position_beside(self, anchor: QWidget) -> None:
         screen = anchor.screen() or QGuiApplication.primaryScreen()

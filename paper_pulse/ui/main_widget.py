@@ -78,9 +78,11 @@ class PaperPulseWidget(MainWidgetUIMixin, QWidget):
         self._search_worker: AdHocSearchWorker | None = None
         self._ai_worker: AISummaryWorker | None = None
         self._abs_translate_worker: AbstractTranslateWorker | None = None
+        self._pending_abs_translate_id: str = ""
         self._enrich_worker: EnrichExistingWorker | None = None
         self._update_worker: UpdateCheckWorker | None = None
         self._available_release: ReleaseInfo | None = None
+        self._preview_theme: str | None = None
 
         self.app_icon = build_app_icon(64)
         self.setWindowTitle("PaperPulse")
@@ -157,9 +159,11 @@ class PaperPulseWidget(MainWidgetUIMixin, QWidget):
 
     # ------------------------------------------------------------------ Styling & Window Mode
     def _apply_theme_and_window_mode(self, *, initial: bool = False) -> None:
+        self._preview_theme = None
         qss = build_stylesheet(self.settings.theme)
         self.setStyleSheet(qss)
         self.detail_win.setStyleSheet(qss)
+        self.detail_win.set_theme(self.settings.theme)
         self.setWindowOpacity(self.settings.opacity)
         self.detail_win.setWindowOpacity(min(1.0, self.settings.opacity + 0.04))
 
@@ -273,7 +277,10 @@ class PaperPulseWidget(MainWidgetUIMixin, QWidget):
         while self.topic_bar_layout.count():
             item = self.topic_bar_layout.takeAt(0)
             if item.widget():
-                item.widget().deleteLater()
+                w = item.widget()
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
         pills = [("all", "全部", ""), ("starred", "★ 收藏", "")]
         pills.extend((t.topic_id, t.name, t.color) for t in self.topics if t.enabled)
         valid_ids = {p[0] for p in pills}
@@ -353,7 +360,10 @@ class PaperPulseWidget(MainWidgetUIMixin, QWidget):
         while self.cards_layout.count() > 1:
             item = self.cards_layout.takeAt(0)
             if item.widget():
-                item.widget().deleteLater()
+                w = item.widget()
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
         self._cards.clear()
         self._visible_papers.clear()
         papers = self._current_papers()
@@ -374,6 +384,7 @@ class PaperPulseWidget(MainWidgetUIMixin, QWidget):
                     paper,
                     selected=(paper.paper_id == self._selected_paper_id),
                     bilingual_titles=self.settings.bilingual_titles,
+                    theme=(self._preview_theme or self.settings.theme),
                 )
                 card.clicked.connect(self._on_paper_clicked)
                 card.star_toggled.connect(self._on_star_toggled)
@@ -620,11 +631,19 @@ class PaperPulseWidget(MainWidgetUIMixin, QWidget):
         self._reload_feed()
 
     def _on_abstract_translate_requested(self, paper_id: str) -> None:
+        if self._quitting:
+            return
         paper = self._visible_papers.get(paper_id) or self.storage.get_paper(paper_id)
         if not paper or not paper.abstract:
             return
-        if self._abs_translate_worker and self._abs_translate_worker.isRunning():
+        if paper.abstract_zh:
+            self.detail_win.set_abstract_zh_result(paper_id, paper.abstract_zh)
             return
+        if self._abs_translate_worker and self._abs_translate_worker.isRunning():
+            self._pending_abs_translate_id = paper_id
+            self.detail_win.set_abstract_translating(paper_id)
+            return
+        self._pending_abs_translate_id = ""
         self.detail_win.set_abstract_translating(paper_id)
         self._abs_translate_worker = AbstractTranslateWorker(
             self.storage,
@@ -633,13 +652,30 @@ class PaperPulseWidget(MainWidgetUIMixin, QWidget):
             parent=self,
         )
         self._abs_translate_worker.finished_ok.connect(self._on_abstract_translate_ok)
-        self._abs_translate_worker.finished_err.connect(self.detail_win.set_abstract_zh_error)
+        self._abs_translate_worker.finished_err.connect(self._on_abstract_translate_err)
         self._abs_translate_worker.start()
+
+    def _flush_pending_abstract_translate(self, finished_id: str) -> None:
+        nxt = self._pending_abs_translate_id
+        self._pending_abs_translate_id = ""
+        if (
+            nxt
+            and nxt != finished_id
+            and not self._quitting
+            and self.detail_win.isVisible()
+            and self.detail_win.current_paper_id == nxt
+        ):
+            QTimer.singleShot(40, lambda pid=nxt: self._on_abstract_translate_requested(pid))
 
     def _on_abstract_translate_ok(self, paper_id: str, abstract_zh: str) -> None:
         if paper_id in self._visible_papers:
             self._visible_papers[paper_id].abstract_zh = abstract_zh
         self.detail_win.set_abstract_zh_result(paper_id, abstract_zh)
+        self._flush_pending_abstract_translate(paper_id)
+
+    def _on_abstract_translate_err(self, paper_id: str, error_msg: str) -> None:
+        self.detail_win.set_abstract_zh_error(paper_id, error_msg)
+        self._flush_pending_abstract_translate(paper_id)
 
     def _show_message(
         self,
@@ -696,6 +732,19 @@ class PaperPulseWidget(MainWidgetUIMixin, QWidget):
             self.status_lbl.setText(f"✓ 缓存目录：{self.storage.db_path.parent}")
         return ok, msg
 
+    def _on_theme_preview(self, theme_key: str) -> None:
+        self._preview_theme = theme_key
+        qss = build_stylesheet(theme_key)
+        self.setStyleSheet(qss)
+        self.detail_win.setStyleSheet(qss)
+        self.detail_win.set_theme(theme_key)
+        self._reload_feed()
+
+    def _on_opacity_preview(self, opacity: float) -> None:
+        clamped = max(0.4, min(1.0, float(opacity)))
+        self.setWindowOpacity(clamped)
+        self.detail_win.setWindowOpacity(min(1.0, clamped + 0.04))
+
     def open_settings(self, initial_tab: int = 0) -> None:
         self._dialog_open = True
         self.dock.expand()
@@ -712,10 +761,21 @@ class PaperPulseWidget(MainWidgetUIMixin, QWidget):
         dlg.clear_cache_requested.connect(self._clear_cache)
         dlg.open_manual_requested.connect(self.open_user_manual)
         dlg.check_update_requested.connect(lambda: self.check_for_updates(silent=False))
+        dlg.theme_preview_requested.connect(self._on_theme_preview)
+        dlg.opacity_preview_requested.connect(self._on_opacity_preview)
         QTimer.singleShot(0, lambda d=dlg: (d.raise_(), d.activateWindow()))
         accepted = dlg.exec() == SettingsDialog.DialogCode.Accepted
         self._dialog_open = False
         if not accepted:
+            if self._preview_theme is not None:
+                self._preview_theme = None
+                qss = build_stylesheet(self.settings.theme)
+                self.setStyleSheet(qss)
+                self.detail_win.setStyleSheet(qss)
+                self.detail_win.set_theme(self.settings.theme)
+                self._reload_feed()
+            self.setWindowOpacity(self.settings.opacity)
+            self.detail_win.setWindowOpacity(min(1.0, self.settings.opacity + 0.04))
             return
         old_bilingual = self.settings.bilingual_titles
         old_es_key = self.settings.easyscholar_key
@@ -877,7 +937,7 @@ class PaperPulseWidget(MainWidgetUIMixin, QWidget):
     def open_about_dialog(self) -> None:
         self._dialog_open = True
         self.dock.expand()
-        dlg = AboutDialog(self)
+        dlg = AboutDialog(self, theme=self.settings.theme)
         dlg.setStyleSheet(build_stylesheet(self.settings.theme))
         dlg.open_manual_requested.connect(self.open_user_manual)
         dlg.check_update_requested.connect(lambda: self.check_for_updates(silent=False))
@@ -903,6 +963,7 @@ class PaperPulseWidget(MainWidgetUIMixin, QWidget):
 
     def quit_app(self) -> None:
         self._quitting = True
+        self._pending_abs_translate_id = ""
         self._save_geometry()
         self.detail_win.close()
         self.tray.hide()

@@ -786,3 +786,47 @@ def test_fallback_http_client_if_sort_top_journal_exclude_and_abstract_zh(
     )
     kept = filter_excluded_papers([good_mpi, bad_mpi, bad_tls], ["parallel", "message passing", "encryption"])
     assert [p.paper_id for p in kept] == ["doi:1/1"]
+
+
+def test_five_curated_themes_and_adaptive_badges() -> None:
+    from paper_pulse.models import Paper, SOURCE_OPENALEX
+    from paper_pulse.ui.theme import (
+        THEME_SPECS,
+        build_journal_badge_specs,
+        build_stylesheet,
+        get_source_badge_style,
+        get_theme_spec,
+        is_dark_theme,
+    )
+
+    keys = [spec["key"] for spec in THEME_SPECS]
+    assert keys == ["light", "paper", "cream", "sage", "dark"]
+    assert is_dark_theme("dark") is True
+    for light_key in ("light", "paper", "cream", "sage"):
+        assert is_dark_theme(light_key) is False
+    # Unknown theme falls back cleanly to dark
+    assert get_theme_spec("unknown_theme")["key"] == "dark"
+
+    for key in keys:
+        qss = build_stylesheet(key)
+        assert "QFrame#WidgetShell" in qss
+        assert "QFrame#ThemeCard" in qss
+        assert "QSlider::groove:horizontal" in qss
+
+    # Light vs dark adaptive contrast for badges
+    fg_dark, _ = get_source_badge_style(SOURCE_OPENALEX, "dark")
+    fg_light, _ = get_source_badge_style(SOURCE_OPENALEX, "light")
+    assert fg_dark != fg_light
+
+    sample = Paper(
+        paper_id="doi:10.1/theme",
+        title="Theme Badge Test",
+        impact_factor="18.4",
+        jcr_quartile="Q1",
+        xr_rank="1区",
+    )
+    dark_specs = build_journal_badge_specs(sample, theme="dark")
+    paper_specs = build_journal_badge_specs(sample, theme="paper")
+    assert len(dark_specs) == 3 and len(paper_specs) == 3
+    assert dark_specs[0][1] != paper_specs[0][1]  # IF foreground adapts to light/dark
+

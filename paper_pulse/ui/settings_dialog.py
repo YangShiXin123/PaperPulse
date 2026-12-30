@@ -5,8 +5,9 @@ from pathlib import Path
 from typing import Callable
 
 from PySide6.QtCore import Qt, QThread, QTimer, QUrl, Signal
-from PySide6.QtGui import QDesktopServices
+from PySide6.QtGui import QDesktopServices, QMouseEvent
 from PySide6.QtWidgets import (
+    QAbstractSpinBox,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -58,7 +59,99 @@ from ..translator import (
 from ..win_desktop import is_autostart_enabled
 from .issn_picker import JournalIssnPickerDialog
 from .journal_presets import TopJournalPresetDialog
-from .theme import build_app_icon
+from .theme import (
+    THEME_SPECS,
+    build_app_icon,
+    build_stylesheet,
+    get_theme_palette,
+    get_theme_spec,
+)
+
+
+class ThemePreviewCard(QFrame):
+    """Clickable visual swatch card representing one curated PaperPulse theme."""
+
+    clicked = Signal(str)
+
+    def __init__(self, spec: dict, *, selected: bool = False, parent=None) -> None:
+        super().__init__(parent)
+        self.theme_key: str = str(spec["key"])
+        self._name: str = str(spec["name"])
+        self.setObjectName("ThemeCard")
+        self.setProperty("selected", selected)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setMinimumWidth(96)
+        self.setFixedHeight(86)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(7, 7, 7, 6)
+        root.setSpacing(4)
+
+        # Miniature live window mockup
+        mini = QFrame()
+        mini.setFixedHeight(36)
+        mini_border = "rgba(255,255,255,36)" if spec["is_dark"] else "rgba(15,23,42,26)"
+        mini.setStyleSheet(
+            f"background-color: {spec['preview_bg']}; "
+            f"border: 1px solid {mini_border}; border-radius: 6px;"
+        )
+        mini_lay = QVBoxLayout(mini)
+        mini_lay.setContentsMargins(5, 4, 5, 4)
+        mini_lay.setSpacing(3)
+
+        top_bar = QHBoxLayout()
+        top_bar.setContentsMargins(0, 0, 0, 0)
+        top_bar.setSpacing(3)
+        pill = QFrame()
+        pill.setFixedSize(18, 4)
+        pill.setStyleSheet(f"background-color: {spec['preview_accent']}; border: none; border-radius: 2px;")
+        top_bar.addWidget(pill)
+        line = QFrame()
+        line.setFixedSize(22, 3)
+        line.setStyleSheet("background-color: rgba(148,163,184,95); border: none; border-radius: 1px;")
+        top_bar.addWidget(line)
+        top_bar.addStretch(1)
+        mini_lay.addLayout(top_bar)
+
+        card1 = QFrame()
+        card1.setFixedHeight(8)
+        card1.setStyleSheet(
+            f"background-color: {spec['preview_card']}; "
+            f"border: none; border-left: 2.5px solid {spec['preview_accent']}; border-radius: 2px;"
+        )
+        mini_lay.addWidget(card1)
+
+        card2 = QFrame()
+        card2.setFixedHeight(6)
+        card2.setStyleSheet(
+            f"background-color: {spec['preview_card']}; border: none; border-radius: 2px;"
+        )
+        mini_lay.addWidget(card2)
+        root.addWidget(mini)
+
+        self.name_lbl = QLabel()
+        self.name_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.name_lbl.setStyleSheet("font-size: 11.5px; font-weight: 700;")
+        root.addWidget(self.name_lbl)
+
+        sub_lbl = QLabel(str(spec["subtitle"]))
+        sub_lbl.setObjectName("MutedLabel")
+        sub_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        sub_lbl.setStyleSheet("font-size: 10px;")
+        root.addWidget(sub_lbl)
+
+        self.set_selected(selected)
+
+    def set_selected(self, selected: bool) -> None:
+        self.setProperty("selected", selected)
+        self.name_lbl.setText(f"✓ {self._name}" if selected else self._name)
+        self.style().unpolish(self)
+        self.style().polish(self)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit(self.theme_key)
+        super().mouseReleaseEvent(event)
 
 
 class AITestWorker(QThread):
@@ -102,6 +195,8 @@ class SettingsDialog(QDialog):
     clear_cache_requested = Signal()
     open_manual_requested = Signal()
     check_update_requested = Signal()
+    theme_preview_requested = Signal(str)
+    opacity_preview_requested = Signal(float)
 
     def __init__(
         self,
@@ -117,12 +212,14 @@ class SettingsDialog(QDialog):
         self.setObjectName("SettingsDialog")
         self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
         self.setWindowTitle("PaperPulse 设置与订阅管理")
-        self.resize(750, 650)
-        self.setMinimumSize(680, 585)
+        self.resize(770, 700)
+        self.setMinimumSize(700, 640)
 
         self._topics: list[TopicSubscription] = copy.deepcopy(topics)
         self._settings: AppSettings = copy.deepcopy(settings)
         self._settings.autostart = is_autostart_enabled()
+        self._selected_theme: str = get_theme_spec(self._settings.theme)["key"]
+        self._theme_cards: dict[str, ThemePreviewCard] = {}
         self._current_data_dir: str = str(Path(current_data_dir).resolve()) if current_data_dir else str(default_data_dir())
         self._migrate_data_dir_fn = migrate_data_dir_fn
         self._loading_topic_form = False
@@ -304,11 +401,33 @@ class SettingsDialog(QDialog):
         self.topic_rss_edit.textChanged.connect(self._sync_topic_from_form)
         form.addRow("RSS 订阅链接：", self.topic_rss_edit)
 
+        max_row = QHBoxLayout()
+        max_row.setSpacing(6)
+        self.topic_max_dec_btn = QPushButton("−")
+        self.topic_max_dec_btn.setObjectName("SecondaryBtn")
+        self.topic_max_dec_btn.setFixedWidth(32)
+        self.topic_max_dec_btn.setAutoRepeat(True)
+        self.topic_max_dec_btn.setToolTip("减少单源抓取篇数")
+        max_row.addWidget(self.topic_max_dec_btn)
+
         self.topic_max_spin = QSpinBox()
         self.topic_max_spin.setRange(3, 40)
         self.topic_max_spin.setSuffix(" 篇 / 源")
-        self.topic_max_spin.valueChanged.connect(self._sync_topic_from_form)
-        form.addRow("单源抓取数：", self.topic_max_spin)
+        self.topic_max_spin.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
+        self.topic_max_spin.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.topic_max_spin.valueChanged.connect(self._on_max_spin_changed)
+        max_row.addWidget(self.topic_max_spin, 1)
+
+        self.topic_max_inc_btn = QPushButton("＋")
+        self.topic_max_inc_btn.setObjectName("SecondaryBtn")
+        self.topic_max_inc_btn.setFixedWidth(32)
+        self.topic_max_inc_btn.setAutoRepeat(True)
+        self.topic_max_inc_btn.setToolTip("增加单源抓取篇数")
+        max_row.addWidget(self.topic_max_inc_btn)
+
+        self.topic_max_dec_btn.clicked.connect(self.topic_max_spin.stepDown)
+        self.topic_max_inc_btn.clicked.connect(self.topic_max_spin.stepUp)
+        form.addRow("单源抓取数：", max_row)
 
         self.topic_color_combo = QComboBox()
         color_names = [
@@ -365,10 +484,27 @@ class SettingsDialog(QDialog):
             self.preset_btn,
             self.topic_rss_edit,
             self.topic_max_spin,
+            self.topic_max_dec_btn,
+            self.topic_max_inc_btn,
             self.topic_color_combo,
             self.topic_enabled_cb,
         ):
             w.setEnabled(enabled)
+        if enabled:
+            self._update_max_spin_buttons()
+
+    def _on_max_spin_changed(self, _value: int) -> None:
+        self._update_max_spin_buttons()
+        self._sync_topic_from_form()
+
+    def _update_max_spin_buttons(self) -> None:
+        if not self.topic_max_spin.isEnabled():
+            self.topic_max_dec_btn.setEnabled(False)
+            self.topic_max_inc_btn.setEnabled(False)
+            return
+        val = self.topic_max_spin.value()
+        self.topic_max_dec_btn.setEnabled(val > self.topic_max_spin.minimum())
+        self.topic_max_inc_btn.setEnabled(val < self.topic_max_spin.maximum())
 
     def _on_topic_selected(self, row: int) -> None:
         self._translate_timer.stop()
@@ -391,6 +527,7 @@ class SettingsDialog(QDialog):
         self.topic_issns_edit.setText(", ".join(topic.issns))
         self.topic_rss_edit.setPlainText("\n".join(topic.rss_urls))
         self.topic_max_spin.setValue(topic.max_results)
+        self._update_max_spin_buttons()
         idx = self.topic_color_combo.findData(topic.color)
         self.topic_color_combo.setCurrentIndex(idx if idx >= 0 else 0)
         self.topic_enabled_cb.setChecked(topic.enabled)
@@ -686,17 +823,31 @@ class SettingsDialog(QDialog):
         self.opacity_slider.setValue(int(round(self._settings.opacity * 100)))
         self.opacity_val_lbl = QLabel(f"{self.opacity_slider.value()}%")
         self.opacity_val_lbl.setMinimumWidth(38)
-        self.opacity_slider.valueChanged.connect(lambda v: self.opacity_val_lbl.setText(f"{v}%"))
+        self.opacity_slider.valueChanged.connect(self._on_opacity_changed)
         opacity_row.addWidget(self.opacity_slider, 1)
         opacity_row.addWidget(self.opacity_val_lbl)
         form.addRow("窗口不透明度：", opacity_row)
 
-        self.theme_combo = QComboBox()
-        self.theme_combo.addItem("深色毛玻璃 (Dark Glass)", "dark")
-        self.theme_combo.addItem("浅色磨砂 (Light Frosted)", "light")
-        t_idx = self.theme_combo.findData(self._settings.theme)
-        self.theme_combo.setCurrentIndex(t_idx if t_idx >= 0 else 0)
-        form.addRow("主题外观：", self.theme_combo)
+        theme_box = QVBoxLayout()
+        theme_box.setContentsMargins(0, 0, 0, 0)
+        theme_box.setSpacing(4)
+        theme_row = QHBoxLayout()
+        theme_row.setContentsMargins(0, 0, 0, 0)
+        theme_row.setSpacing(7)
+        self._theme_cards.clear()
+        for spec in THEME_SPECS:
+            card = ThemePreviewCard(
+                spec,
+                selected=(spec["key"] == self._selected_theme),
+            )
+            card.clicked.connect(self._on_theme_card_clicked)
+            self._theme_cards[spec["key"]] = card
+            theme_row.addWidget(card, 1)
+        theme_box.addLayout(theme_row)
+        theme_hint = QLabel("点击卡片即时预览全局主题与徽章配色，点击「保存并应用」生效，「取消」自动还原。")
+        theme_hint.setObjectName("MutedLabel")
+        theme_box.addWidget(theme_hint)
+        form.addRow("主题外观：", theme_box)
 
         self.refresh_combo = QComboBox()
         for label, mins in (
@@ -1011,23 +1162,42 @@ class SettingsDialog(QDialog):
         author_title.setStyleSheet("font-size: 13.5px; font-weight: 700;")
         layout.addWidget(author_title)
 
-        author_info = QLabel(
+        self.author_info_lbl = QLabel()
+        self.author_info_lbl.setTextFormat(Qt.TextFormat.RichText)
+        self.author_info_lbl.setOpenExternalLinks(True)
+        self.author_info_lbl.setWordWrap(True)
+        self.author_info_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
+        self._refresh_help_author_html(self._selected_theme)
+        layout.addWidget(self.author_info_lbl)
+
+        layout.addStretch(1)
+        return page
+
+    def _refresh_help_author_html(self, theme: str) -> None:
+        if not hasattr(self, "author_info_lbl"):
+            return
+        accent = get_theme_palette(theme)["accent"]
+        self.author_info_lbl.setText(
             f"<p style='line-height:1.85; margin:0;'>"
-            f"<b>作者：</b><a href='{AUTHOR_URL}' style='color:#60A5FA; text-decoration:none;'>{__author__}</a><br/>"
-            f"<b>GitHub 仓库：</b><a href='{REPO_URL}' style='color:#60A5FA; text-decoration:none;'>{REPO_URL}</a><br/>"
+            f"<b>作者：</b><a href='{AUTHOR_URL}' style='color:{accent}; text-decoration:none;'>{__author__}</a><br/>"
+            f"<b>GitHub 仓库：</b><a href='{REPO_URL}' style='color:{accent}; text-decoration:none;'>{REPO_URL}</a><br/>"
             f"<b>开源协议：</b>MIT License（欢迎 Star、提交 Issue 与 Pull Request 共同维护）<br/>"
             f"<b>文献数据源：</b>arXiv · OpenAlex · PubMed · Crossref · 通用 RSS<br/>"
             f"<b>期刊指标库：</b>内置 22,980 本期刊离线索引（JCR 2025 IF/分区 + 2026 新锐分区，致谢 lcpmgh/journal）"
             f"</p>"
         )
-        author_info.setTextFormat(Qt.TextFormat.RichText)
-        author_info.setOpenExternalLinks(True)
-        author_info.setWordWrap(True)
-        author_info.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
-        layout.addWidget(author_info)
 
-        layout.addStretch(1)
-        return page
+    def _on_opacity_changed(self, value: int) -> None:
+        self.opacity_val_lbl.setText(f"{value}%")
+        self.opacity_preview_requested.emit(value / 100.0)
+
+    def _on_theme_card_clicked(self, theme_key: str) -> None:
+        self._selected_theme = get_theme_spec(theme_key)["key"]
+        for key, card in self._theme_cards.items():
+            card.set_selected(key == self._selected_theme)
+        self.setStyleSheet(build_stylesheet(self._selected_theme))
+        self._refresh_help_author_html(self._selected_theme)
+        self.theme_preview_requested.emit(self._selected_theme)
 
     def _on_ai_preset_changed(self, preset_name: str) -> None:
         preset = AI_PROVIDER_PRESETS.get(preset_name)
@@ -1092,7 +1262,7 @@ class SettingsDialog(QDialog):
         self._topics = valid_topics
         self._settings.desktop_mode = str(self.mode_combo.currentData() or DESKTOP_MODE_NORMAL)
         self._settings.opacity = self.opacity_slider.value() / 100.0
-        self._settings.theme = str(self.theme_combo.currentData() or "dark")
+        self._settings.theme = self._selected_theme
         self._settings.refresh_interval_minutes = int(self.refresh_combo.currentData() or 60)
         self._settings.lookback_days = int(self.lookback_combo.currentData() or 180)
         self._settings.edge_snap = self.edge_snap_cb.isChecked()

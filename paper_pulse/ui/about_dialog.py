@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (
 )
 
 from .. import AUTHOR_URL, REPO_URL, __app_name__, __author__, __version__
-from .theme import build_app_icon
+from .theme import build_app_icon, get_theme_palette
 
 
 class AboutDialog(QDialog):
@@ -21,8 +21,9 @@ class AboutDialog(QDialog):
     open_manual_requested = Signal()
     check_update_requested = Signal()
 
-    def __init__(self, parent=None) -> None:
+    def __init__(self, parent=None, *, theme: str = "dark") -> None:
         super().__init__(parent)
+        accent = get_theme_palette(theme)["accent"]
         self.setObjectName("SettingsDialog")
         self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
         self.setWindowTitle(f"关于 {__app_name__} & 作者信息")
@@ -62,8 +63,8 @@ class AboutDialog(QDialog):
         # Author & Project details
         info = QLabel(
             f"<p style='line-height:1.75; margin:0;'>"
-            f"<b>作者：</b><a href='{AUTHOR_URL}' style='color:#60A5FA; text-decoration:none;'>{__author__}</a><br/>"
-            f"<b>开源仓库：</b><a href='{REPO_URL}' style='color:#60A5FA; text-decoration:none;'>{REPO_URL}</a><br/>"
+            f"<b>作者：</b><a href='{AUTHOR_URL}' style='color:{accent}; text-decoration:none;'>{__author__}</a><br/>"
+            f"<b>开源仓库：</b><a href='{REPO_URL}' style='color:{accent}; text-decoration:none;'>{REPO_URL}</a><br/>"
             f"<b>开源协议：</b>MIT License（欢迎 Star、提 Issue 与 PR 共同维护）<br/>"
             f"<b>核心数据：</b>arXiv / OpenAlex / PubMed / Crossref / 通用 RSS<br/>"
             f"<b>期刊指标：</b>内置 2.3 万刊离线库（JCR 2025 IF/分区 + 2026 新锐分区，致谢 lcpmgh/journal）"
