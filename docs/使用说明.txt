@@ -1,10 +1,10 @@
-PaperPulse — Windows 桌面最新文献小组件（v1.2.1）
+PaperPulse — Windows 桌面最新文献小组件（v1.2.2）
 ========================================================
 作者：王宇州、杨世鑫 (https://github.com/YangShiXin123)
 开源仓库：https://github.com/YangShiXin123/PaperPulse
 
 【快速开始】
-1. 推荐使用安装向导 PaperPulse-Setup-1.2.1.exe 安装到非 C 盘目录（如 D:\PaperPulse）；
+1. 推荐使用安装向导 PaperPulse-Setup-1.2.2.exe 安装到非 C 盘目录（如 D:\PaperPulse）；
    若使用绿色免安装压缩包，请解压到个人可写文件夹后双击 PaperPulse.exe 启动。
    - 若 Windows Defender 首次弹出“Windows 已保护你的电脑”，点击“更多信息 → 仍要运行”即可。
 

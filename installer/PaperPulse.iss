@@ -3,7 +3,7 @@
 
 #define MyAppName "PaperPulse"
 #ifndef MyAppVersion
-  #define MyAppVersion "1.2.1"
+  #define MyAppVersion "1.2.2"
 #endif
 #define MyAppPublisher "PaperPulse"
 #define MyAppExeName "PaperPulse.exe"

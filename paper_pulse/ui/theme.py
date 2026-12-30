@@ -776,6 +776,18 @@ def build_stylesheet(theme: str = "dark") -> str:
         background-color: {p["accent_soft"]};
     }}
 
+    QFrame#SettingsSection {{
+        background-color: {p["dialog_bg"]};
+        border: 1px solid {p["card_border"]};
+        border-radius: 12px;
+    }}
+
+    QLabel#SectionTitle {{
+        color: {p["text"]};
+        font-size: 12.5px;
+        font-weight: 700;
+    }}
+
     QMenu {{
         background-color: {p["dialog_pane"]};
         color: {p["text"]};

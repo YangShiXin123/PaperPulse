@@ -1,4 +1,4 @@
-# PaperPulse 使用说明书（v1.2.1）
+# PaperPulse 使用说明书（v1.2.2）
 
 **PaperPulse** 是一款面向科研人员的轻量化 Windows 桌面最新文献追踪小组件，支持在桌面上直接追踪 **arXiv / OpenAlex / PubMed / Crossref / 通用 RSS** 五大来源的最新论文，自动完成 **中英双语标题与中文摘要免 Key 翻译**、**期刊 IF / JCR 分区 / 2026 新锐分区标注**、**5 套精选磨砂主题切换**、**AI 中文速读** 与 **Zotero BibTeX 一键导出**。
 
@@ -31,7 +31,7 @@ flowchart LR
 ## 二、安装与首次启动
 
 ### 1. 运行安装程序
-1. 双击最新安装包 `PaperPulse-Setup-1.2.1.exe`（无需安装 Python 或任何运行库，无需管理员权限）。
+1. 双击最新安装包 `PaperPulse-Setup-1.2.2.exe`（无需安装 Python 或任何运行库，无需管理员权限）。
 2. 若 Windows Defender 首次弹出 **“Windows 已保护你的电脑”**，点击 **「更多信息」→「仍要运行」** 即可。
 3. **选择安装路径**：向导默认优先选择非系统本地盘（如 `D:\PaperPulse`）；你可点击「浏览」改到任意个人可写目录。
    - 请勿选择需要管理员权限的系统受保护目录（如 `C:\Program Files`），以免影响本地数据库写入。

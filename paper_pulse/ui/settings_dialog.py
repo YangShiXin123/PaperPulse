@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QFormLayout,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -22,6 +23,8 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QScrollArea,
+    QSizePolicy,
     QSlider,
     QSpinBox,
     QTabWidget,
@@ -212,8 +215,8 @@ class SettingsDialog(QDialog):
         self.setObjectName("SettingsDialog")
         self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
         self.setWindowTitle("PaperPulse 设置与订阅管理")
-        self.resize(770, 700)
-        self.setMinimumSize(700, 640)
+        self.resize(780, 680)
+        self.setMinimumSize(680, 560)
 
         self._topics: list[TopicSubscription] = copy.deepcopy(topics)
         self._settings: AppSettings = copy.deepcopy(settings)
@@ -304,10 +307,17 @@ class SettingsDialog(QDialog):
 
         layout.addLayout(left_col, 4)
 
-        # Right column: topic editor form
-        right_col = QVBoxLayout()
+        # Right column: topic editor form inside a borderless scroll area (DPI-safe)
+        right_scroll = QScrollArea()
+        right_scroll.setWidgetResizable(True)
+        right_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        right_panel = QWidget()
+        right_col = QVBoxLayout(right_panel)
+        right_col.setContentsMargins(2, 0, 8, 4)
         right_col.setSpacing(8)
-        right_col.addWidget(QLabel("方向配置详情"))
+        detail_hdr = QLabel("方向配置详情")
+        detail_hdr.setObjectName("SectionTitle")
+        right_col.addWidget(detail_hdr)
 
         form = QFormLayout()
         form.setSpacing(10)
@@ -449,7 +459,8 @@ class SettingsDialog(QDialog):
 
         right_col.addLayout(form)
         right_col.addStretch(1)
-        layout.addLayout(right_col, 6)
+        right_scroll.setWidget(right_panel)
+        layout.addWidget(right_scroll, 6)
         return page
 
     def _refresh_topic_list(self, select_row: int = -1) -> None:
@@ -801,39 +812,39 @@ class SettingsDialog(QDialog):
 
     # ------------------------------------------------------------------ Tab 2
     def _build_desktop_tab(self) -> QWidget:
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+
         page = QWidget()
         layout = QVBoxLayout(page)
-        layout.setContentsMargins(10, 10, 10, 10)
-        layout.setSpacing(12)
+        layout.setContentsMargins(4, 4, 8, 6)
+        layout.setSpacing(10)
 
-        form = QFormLayout()
-        form.setSpacing(10)
+        # ---- Section 1: Appearance & Window ----
+        sec_theme = QFrame()
+        sec_theme.setObjectName("SettingsSection")
+        st_lay = QVBoxLayout(sec_theme)
+        st_lay.setContentsMargins(14, 11, 14, 12)
+        st_lay.setSpacing(9)
 
-        self.mode_combo = QComboBox()
-        self.mode_combo.addItem("贴壁底层（固定在桌面壁纸上层，不遮挡工作窗口）", DESKTOP_MODE_DESKTOP)
-        self.mode_combo.addItem("常规悬浮窗口（标准无边框桌面小组件）", DESKTOP_MODE_NORMAL)
-        self.mode_combo.addItem("始终置顶悬浮（浮在所有窗口最前方）", DESKTOP_MODE_TOP)
-        idx = self.mode_combo.findData(self._settings.desktop_mode)
-        self.mode_combo.setCurrentIndex(idx if idx >= 0 else 1)
-        form.addRow("桌面层级模式：", self.mode_combo)
+        st_hdr = QHBoxLayout()
+        st_title = QLabel("🎨 外观与窗口")
+        st_title.setObjectName("SectionTitle")
+        st_hdr.addWidget(st_title)
+        st_hdr.addStretch(1)
+        theme_hint = QLabel("点击卡片或拖动滑块实时预览，「取消」自动还原")
+        theme_hint.setObjectName("MutedLabel")
+        st_hdr.addWidget(theme_hint)
+        st_lay.addLayout(st_hdr)
 
-        opacity_row = QHBoxLayout()
-        self.opacity_slider = QSlider(Qt.Orientation.Horizontal)
-        self.opacity_slider.setRange(40, 100)
-        self.opacity_slider.setValue(int(round(self._settings.opacity * 100)))
-        self.opacity_val_lbl = QLabel(f"{self.opacity_slider.value()}%")
-        self.opacity_val_lbl.setMinimumWidth(38)
-        self.opacity_slider.valueChanged.connect(self._on_opacity_changed)
-        opacity_row.addWidget(self.opacity_slider, 1)
-        opacity_row.addWidget(self.opacity_val_lbl)
-        form.addRow("窗口不透明度：", opacity_row)
-
-        theme_box = QVBoxLayout()
-        theme_box.setContentsMargins(0, 0, 0, 0)
-        theme_box.setSpacing(4)
-        theme_row = QHBoxLayout()
+        # Dedicated fixed-height container so Qt never squashes theme cards at any DPI
+        theme_strip = QWidget()
+        theme_strip.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        theme_strip.setFixedHeight(90)
+        theme_row = QHBoxLayout(theme_strip)
         theme_row.setContentsMargins(0, 0, 0, 0)
-        theme_row.setSpacing(7)
+        theme_row.setSpacing(8)
         self._theme_cards.clear()
         for spec in THEME_SPECS:
             card = ThemePreviewCard(
@@ -843,12 +854,47 @@ class SettingsDialog(QDialog):
             card.clicked.connect(self._on_theme_card_clicked)
             self._theme_cards[spec["key"]] = card
             theme_row.addWidget(card, 1)
-        theme_box.addLayout(theme_row)
-        theme_hint = QLabel("点击卡片即时预览全局主题与徽章配色，点击「保存并应用」生效，「取消」自动还原。")
-        theme_hint.setObjectName("MutedLabel")
-        theme_box.addWidget(theme_hint)
-        form.addRow("主题外观：", theme_box)
+        st_lay.addWidget(theme_strip)
 
+        win_row = QHBoxLayout()
+        win_row.setSpacing(10)
+        win_row.addWidget(QLabel("桌面层级："))
+        self.mode_combo = QComboBox()
+        self.mode_combo.addItem("贴壁底层（不遮挡工作窗）", DESKTOP_MODE_DESKTOP)
+        self.mode_combo.addItem("常规悬浮窗口", DESKTOP_MODE_NORMAL)
+        self.mode_combo.addItem("始终置顶悬浮", DESKTOP_MODE_TOP)
+        idx = self.mode_combo.findData(self._settings.desktop_mode)
+        self.mode_combo.setCurrentIndex(idx if idx >= 0 else 1)
+        win_row.addWidget(self.mode_combo, 3)
+
+        win_row.addSpacing(8)
+        win_row.addWidget(QLabel("不透明度："))
+        self.opacity_slider = QSlider(Qt.Orientation.Horizontal)
+        self.opacity_slider.setRange(40, 100)
+        self.opacity_slider.setValue(int(round(self._settings.opacity * 100)))
+        self.opacity_val_lbl = QLabel(f"{self.opacity_slider.value()}%")
+        self.opacity_val_lbl.setMinimumWidth(36)
+        self.opacity_val_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.opacity_slider.valueChanged.connect(self._on_opacity_changed)
+        win_row.addWidget(self.opacity_slider, 2)
+        win_row.addWidget(self.opacity_val_lbl)
+        st_lay.addLayout(win_row)
+        layout.addWidget(sec_theme)
+
+        # ---- Section 2: Sync & Desktop Behavior ----
+        sec_sync = QFrame()
+        sec_sync.setObjectName("SettingsSection")
+        ss_lay = QVBoxLayout(sec_sync)
+        ss_lay.setContentsMargins(14, 11, 14, 12)
+        ss_lay.setSpacing(9)
+
+        ss_title = QLabel("🔄 刷新与桌面行为")
+        ss_title.setObjectName("SectionTitle")
+        ss_lay.addWidget(ss_title)
+
+        freq_row = QHBoxLayout()
+        freq_row.setSpacing(10)
+        freq_row.addWidget(QLabel("自动刷新："))
         self.refresh_combo = QComboBox()
         for label, mins in (
             ("每 15 分钟", 15),
@@ -862,8 +908,10 @@ class SettingsDialog(QDialog):
             self.refresh_combo.addItem(label, mins)
         r_idx = self.refresh_combo.findData(self._settings.refresh_interval_minutes)
         self.refresh_combo.setCurrentIndex(r_idx if r_idx >= 0 else 2)
-        form.addRow("自动刷新频率：", self.refresh_combo)
+        freq_row.addWidget(self.refresh_combo, 1)
 
+        freq_row.addSpacing(12)
+        freq_row.addWidget(QLabel("文献范围："))
         self.lookback_combo = QComboBox()
         for label, days in (
             ("最近 30 天", 30),
@@ -874,40 +922,57 @@ class SettingsDialog(QDialog):
             self.lookback_combo.addItem(label, days)
         l_idx = self.lookback_combo.findData(self._settings.lookback_days)
         self.lookback_combo.setCurrentIndex(l_idx if l_idx >= 0 else 2)
-        form.addRow("最新文献范围：", self.lookback_combo)
+        freq_row.addWidget(self.lookback_combo, 1)
+        ss_lay.addLayout(freq_row)
 
-        layout.addLayout(form)
+        cb_grid = QGridLayout()
+        cb_grid.setContentsMargins(0, 2, 0, 0)
+        cb_grid.setHorizontalSpacing(18)
+        cb_grid.setVerticalSpacing(7)
 
-        self.edge_snap_cb = QCheckBox("拖动到屏幕左/右/上边缘时自动吸附")
+        self.edge_snap_cb = QCheckBox("拖动到屏幕左/右/上边缘自动吸附")
         self.edge_snap_cb.setChecked(self._settings.edge_snap)
-        layout.addWidget(self.edge_snap_cb)
+        cb_grid.addWidget(self.edge_snap_cb, 0, 0)
 
-        self.edge_hide_cb = QCheckBox("停靠屏幕边缘时，鼠标移出自动收起（悬停边缘滑出）")
+        self.edge_hide_cb = QCheckBox("停靠边缘移出自动收起（悬停滑出）")
         self.edge_hide_cb.setChecked(self._settings.edge_auto_hide)
-        layout.addWidget(self.edge_hide_cb)
+        cb_grid.addWidget(self.edge_hide_cb, 0, 1)
 
-        self.notify_cb = QCheckBox("后台刷新发现新文献时，在任务栏右下角弹出提醒")
+        self.notify_cb = QCheckBox("发现新文献时右下角弹窗提醒")
         self.notify_cb.setChecked(self._settings.notify_new_papers)
-        layout.addWidget(self.notify_cb)
+        cb_grid.addWidget(self.notify_cb, 1, 0)
 
-        self.autostart_cb = QCheckBox("Windows 开机自动启动（静默后台运行）")
+        self.autostart_cb = QCheckBox("Windows 开机自动启动（静默后台）")
         self.autostart_cb.setChecked(self._settings.autostart)
-        layout.addWidget(self.autostart_cb)
+        cb_grid.addWidget(self.autostart_cb, 1, 1)
 
         self.bilingual_cb = QCheckBox("文献标题中英双语显示（免 Key 自动翻译并缓存到本地）")
         self.bilingual_cb.setChecked(self._settings.bilingual_titles)
-        layout.addWidget(self.bilingual_cb)
+        cb_grid.addWidget(self.bilingual_cb, 2, 0, 1, 2)
+        ss_lay.addLayout(cb_grid)
+        layout.addWidget(sec_sync)
 
-        es_form = QFormLayout()
-        es_form.setSpacing(6)
-        self.easyscholar_key_edit = QLineEdit(self._settings.easyscholar_key)
-        self.easyscholar_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
-        self.easyscholar_key_edit.setPlaceholderText("可选：留空则使用内置离线库（JCR 2025 IF/分区 + 2026 新锐分区）")
-        es_form.addRow("EasyScholar Key：", self.easyscholar_key_edit)
+        # ---- Section 3: Storage & Journal Metrics ----
+        sec_data = QFrame()
+        sec_data.setObjectName("SettingsSection")
+        sd_lay = QVBoxLayout(sec_data)
+        sd_lay.setContentsMargins(14, 11, 14, 12)
+        sd_lay.setSpacing(8)
+
+        sd_hdr = QHBoxLayout()
+        sd_title = QLabel("💾 数据缓存与期刊库")
+        sd_title.setObjectName("SectionTitle")
+        sd_hdr.addWidget(sd_title)
+        sd_hdr.addStretch(1)
         j_count = get_journal_metrics_service().count_journals()
-        es_hint = QLabel(f"当前内置离线期刊库已收录 {j_count:,} 本期刊（自动匹配 IF、JCR Q1-Q4、2026 新锐分区）。")
+        es_hint = QLabel(f"内置离线库已收录 {j_count:,} 本期刊（IF / JCR / 2026 新锐）")
         es_hint.setObjectName("MutedLabel")
-        es_form.addRow("", es_hint)
+        sd_hdr.addWidget(es_hint)
+        sd_lay.addLayout(sd_hdr)
+
+        data_form = QFormLayout()
+        data_form.setContentsMargins(0, 0, 0, 0)
+        data_form.setSpacing(8)
 
         cache_row = QHBoxLayout()
         cache_row.setSpacing(6)
@@ -926,28 +991,36 @@ class SettingsDialog(QDialog):
         self.change_data_dir_btn.setEnabled(self._migrate_data_dir_fn is not None)
         self.change_data_dir_btn.clicked.connect(self._change_data_dir)
         cache_row.addWidget(self.change_data_dir_btn)
-        es_form.addRow("缓存目录：", cache_row)
+        data_form.addRow("缓存目录：", cache_row)
 
-        cache_hint = QLabel("默认存放在程序目录下的 user_data（不占 C 盘），修改目录会自动迁移数据库。")
-        cache_hint.setObjectName("MutedLabel")
-        es_form.addRow("", cache_hint)
-        layout.addLayout(es_form)
-
-        layout.addStretch(1)
+        self.easyscholar_key_edit = QLineEdit(self._settings.easyscholar_key)
+        self.easyscholar_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.easyscholar_key_edit.setPlaceholderText("可选：留空则直接使用内置离线期刊库")
+        data_form.addRow("EasyScholar Key：", self.easyscholar_key_edit)
+        sd_lay.addLayout(data_form)
 
         maint_row = QHBoxLayout()
-        export_btn = QPushButton("📤 导出收藏为 .bib (Zotero)")
+        maint_row.setSpacing(8)
+        cache_hint = QLabel("默认存于安装目录 user_data（不占 C 盘），修改自动迁移")
+        cache_hint.setObjectName("MutedLabel")
+        maint_row.addWidget(cache_hint, 1)
+
+        export_btn = QPushButton("📤 导出收藏 .bib")
         export_btn.setObjectName("SecondaryBtn")
+        export_btn.setToolTip("将所有收藏文献导出为标准 .bib 文件（适配 Zotero）")
         export_btn.clicked.connect(self.export_starred_bibtex_requested.emit)
         maint_row.addWidget(export_btn)
 
-        clear_btn = QPushButton("🗑️ 清空未收藏文献缓存")
+        clear_btn = QPushButton("🗑️ 清空未收藏缓存")
         clear_btn.setObjectName("SecondaryBtn")
         clear_btn.clicked.connect(self._confirm_clear_cache)
         maint_row.addWidget(clear_btn)
-        maint_row.addStretch(1)
-        layout.addLayout(maint_row)
-        return page
+        sd_lay.addLayout(maint_row)
+        layout.addWidget(sec_data)
+
+        layout.addStretch(1)
+        scroll.setWidget(page)
+        return scroll
 
     def _open_data_dir(self) -> None:
         target = Path(self._current_data_dir)
