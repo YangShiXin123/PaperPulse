@@ -32,11 +32,17 @@ from paper_pulse.ui.issn_picker import JournalIssnPickerDialog  # noqa: E402
 from paper_pulse.ui.journal_presets import TopJournalPresetDialog  # noqa: E402
 from paper_pulse.ui.main_widget import PaperPulseWidget  # noqa: E402
 from paper_pulse.ui.settings_dialog import SettingsDialog  # noqa: E402
-from paper_pulse.ui.theme import build_stylesheet  # noqa: E402
+from paper_pulse.ui.theme import THEME_SPECS, build_stylesheet  # noqa: E402
 
 
-def _grab_with_backdrop(widget: QWidget, out_path: Path, *, pad: int = 24) -> None:
-    """Capture a widget; if translucent, composite onto a clean dark gradient backdrop."""
+def _grab_with_backdrop(
+    widget: QWidget,
+    out_path: Path,
+    *,
+    pad: int = 24,
+    light_backdrop: bool = False,
+) -> None:
+    """Capture a widget; composite onto a clean gradient backdrop."""
     widget.repaint()
     QApplication.processEvents()
     fg = widget.grab()
@@ -50,9 +56,14 @@ def _grab_with_backdrop(widget: QWidget, out_path: Path, *, pad: int = 24) -> No
     painter = QPainter(canvas)
     painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
     grad = QLinearGradient(0, 0, canvas.width() / dpr, canvas.height() / dpr)
-    grad.setColorAt(0.0, QColor("#0B1120"))
-    grad.setColorAt(0.5, QColor("#172554"))
-    grad.setColorAt(1.0, QColor("#0F172A"))
+    if light_backdrop:
+        grad.setColorAt(0.0, QColor("#E2E8F0"))
+        grad.setColorAt(0.5, QColor("#DBEAFE"))
+        grad.setColorAt(1.0, QColor("#E0E7FF"))
+    else:
+        grad.setColorAt(0.0, QColor("#0B1120"))
+        grad.setColorAt(0.5, QColor("#172554"))
+        grad.setColorAt(1.0, QColor("#0F172A"))
     painter.fillRect(QRect(0, 0, int(canvas.width() / dpr), int(canvas.height() / dpr)), grad)
     painter.drawPixmap(pad, pad, fg)
     painter.end()
@@ -73,6 +84,7 @@ def _seed_demo_storage(db_path: Path) -> tuple[PaperStorage, list[TopicSubscript
         name="肿瘤免疫 & 病理",
         query="三级淋巴结构、多重免疫组织化学",
         query_en="tertiary lymphoid structures, multiplex immunohistochemistry, mIHC",
+        exclude_terms="encryption, handshake, protocol",
         sources=[SOURCE_ARXIV, SOURCE_OPENALEX, SOURCE_PUBMED, SOURCE_CROSSREF, SOURCE_RSS],
         max_results=10,
         enabled=True,
@@ -104,7 +116,7 @@ def _seed_demo_storage(db_path: Path) -> tuple[PaperStorage, list[TopicSubscript
     settings = AppSettings(
         desktop_mode=DESKTOP_MODE_DESKTOP,
         opacity=0.95,
-        theme="dark",
+        theme="paper",
         refresh_interval_minutes=60,
         lookback_days=180,
         edge_snap=True,
@@ -132,6 +144,10 @@ def _seed_demo_storage(db_path: Path) -> tuple[PaperStorage, list[TopicSubscript
             "multimodal spatial foundation model trained on 12,400 mIHC and H&E slides across eight solid "
             "tumor cohorts, achieving an AUROC of 0.91 for predicting anti-PD-1 response while providing "
             "interpretable cellular neighborhood biomarkers."
+        ),
+        abstract_zh=(
+            "肿瘤微环境中的三级淋巴结构（TLS）与免疫检查点阻断治疗的良好疗效高度相关，但在全切片多重免疫组化（mIHC）图像中实现标准化量化仍具挑战。"
+            "本文提出一种基于 8 个实体瘤队列、共 12,400 张 mIHC 与 H&E 全切片训练的多模态空间基础模型，在抗 PD-1 免疫疗效预测中取得 0.91 的 AUROC，并输出具备可解释性的细胞邻域生物标志物。"
         ),
         published_date="2026-12-26",
         source=SOURCE_RSS,
@@ -245,24 +261,47 @@ def main() -> int:
     tmp_dir = Path(tempfile.mkdtemp(prefix="pp_manual_cap_"))
     store, topics, featured_paper = _seed_demo_storage(tmp_dir / "demo.db")
     try:
-        # 1. Main widget
+        # 1. Main widget (Warm Paper theme, showing unread bar, multi-select sources, Top-Journal & IF sort)
         widget = PaperPulseWidget(storage=store, auto_sync=False)
         widget.resize(450, 740)
         widget.move(80, 60)
         widget.show()
         app.processEvents()
+        app.processEvents()
         widget.status_lbl.setText("同步完成 (16:20) · 显示 4 / 共 4 篇")
-        _grab_with_backdrop(widget, out_docs / "01_main_widget.png", pad=22)
+        _grab_with_backdrop(widget, out_docs / "01_main_widget.png", pad=22, light_backdrop=True)
 
-        # 2. Detail panel with AI summary
+        # 2. Detail panel (Chinese abstract on top + AI summary below)
         widget._on_paper_clicked(featured_paper.paper_id)
         widget.detail_win.resize(485, 690)
         widget.detail_win.move(550, 60)
         app.processEvents()
-        _grab_with_backdrop(widget.detail_win, out_docs / "02_detail_panel.png", pad=22)
+        app.processEvents()
+        _grab_with_backdrop(widget.detail_win, out_docs / "02_detail_panel.png", pad=22, light_backdrop=True)
         widget.detail_win.hide()
 
-        # 3. Settings Tab 0 (Topics + editable query_en)
+        # 8. 5-theme comparison showcase strip
+        widget.resize(430, 560)
+        snaps = []
+        for spec in THEME_SPECS:
+            widget._on_theme_preview(spec["key"])
+            app.processEvents()
+            app.processEvents()
+            snaps.append(widget.grab())
+        gap = 16
+        cw, ch = snaps[0].width(), snaps[0].height()
+        dpr = snaps[0].devicePixelRatio()
+        strip = QPixmap(cw * len(snaps) + int(round(gap * dpr)) * (len(snaps) + 1), ch + int(round(gap * dpr)) * 2)
+        strip.setDevicePixelRatio(dpr)
+        strip.fill(QColor("#E2E8F0"))
+        p = QPainter(strip)
+        cw_l = int(round(cw / dpr))
+        for i, pm in enumerate(snaps):
+            p.drawPixmap(gap + i * (cw_l + gap), gap, pm)
+        p.end()
+        strip.save(str(out_docs / "08_themes_showcase.png"), "PNG")
+
+        # 3. Settings Tab 0 (Topics + editable query_en + exclude_terms + stepper spinbox)
         dlg = SettingsDialog(
             topics,
             widget.settings,
@@ -270,9 +309,9 @@ def main() -> int:
             current_data_dir=r"D:\PaperPulse\user_data",
             migrate_data_dir_fn=lambda d, l: (True, d),
         )
-        dlg.setStyleSheet(build_stylesheet("dark"))
-        dlg.resize(830, 660)
-        dlg.move(120, 60)
+        dlg.setStyleSheet(build_stylesheet("paper"))
+        dlg.resize(830, 710)
+        dlg.move(120, 40)
         dlg.show()
         app.processEvents()
         dlg.topic_query_en_edit.setCursorPosition(0)
@@ -282,7 +321,7 @@ def main() -> int:
 
         # 4. Offline ISSN Picker searching abbreviation "TMI"
         picker = JournalIssnPickerDialog(dlg)
-        picker.setStyleSheet(build_stylesheet("dark"))
+        picker.setStyleSheet(build_stylesheet("paper"))
         picker.resize(620, 440)
         picker.show()
         picker.search_edit.setText("TMI")
@@ -295,11 +334,10 @@ def main() -> int:
 
         # 5. Top Journal Multi-select Presets
         presets = TopJournalPresetDialog(dlg)
-        presets.setStyleSheet(build_stylesheet("dark"))
+        presets.setStyleSheet(build_stylesheet("paper"))
         presets.resize(670, 500)
         presets.show()
         app.processEvents()
-        # Check a few presets to show multi-select count
         for idx in (0, 1, 6, 9):
             if idx < len(presets._checkboxes):
                 presets._checkboxes[idx][0].setChecked(True)
@@ -307,7 +345,7 @@ def main() -> int:
         _grab_dialog(presets, out_docs / "05_journal_presets.png")
         presets.close()
 
-        # 6. Settings Tab 1 (Desktop, Refresh, Cache Dir)
+        # 6. Settings Tab 1 (5 Visual Theme Cards, Desktop, Refresh, Cache Dir)
         dlg.tabs.setCurrentIndex(1)
         app.processEvents()
         _grab_dialog(dlg, out_docs / "06_settings_desktop.png")
@@ -316,6 +354,11 @@ def main() -> int:
         dlg.tabs.setCurrentIndex(2)
         app.processEvents()
         _grab_dialog(dlg, out_docs / "07_settings_ai.png")
+
+        # 9. Settings Tab 3 (Help, Update Check, Author Credits)
+        dlg.tabs.setCurrentIndex(3)
+        app.processEvents()
+        _grab_dialog(dlg, out_docs / "09_settings_help.png")
 
         dlg.close()
         widget.hide_to_tray()

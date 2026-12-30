@@ -1,11 +1,12 @@
 """PaperPulse — Windows desktop latest-literature widget."""
 
 __app_name__ = "PaperPulse"
-__version__ = "1.2.0"
-__author__ = "YangShiXin123"
-GITHUB_REPO = "YangShiXin123/PaperPulse"
+__version__ = "1.2.1"
+__author__ = "王宇州、杨世鑫"
+GITHUB_OWNER = "YangShiXin123"
+GITHUB_REPO = f"{GITHUB_OWNER}/PaperPulse"
 REPO_URL = f"https://github.com/{GITHUB_REPO}"
-AUTHOR_URL = f"https://github.com/{__author__}"
+AUTHOR_URL = f"https://github.com/{GITHUB_OWNER}"
 RELEASES_PAGE_URL = f"{REPO_URL}/releases"
 ISSUES_URL = f"{REPO_URL}/issues"
 ONLINE_MANUAL_URL = (

@@ -63,7 +63,7 @@ class AboutDialog(QDialog):
         # Author & Project details
         info = QLabel(
             f"<p style='line-height:1.75; margin:0;'>"
-            f"<b>作者：</b><a href='{AUTHOR_URL}' style='color:{accent}; text-decoration:none;'>{__author__}</a><br/>"
+            f"<b>作者：</b>王宇州、<a href='{AUTHOR_URL}' style='color:{accent}; text-decoration:none;'>杨世鑫</a><br/>"
             f"<b>开源仓库：</b><a href='{REPO_URL}' style='color:{accent}; text-decoration:none;'>{REPO_URL}</a><br/>"
             f"<b>开源协议：</b>MIT License（欢迎 Star、提 Issue 与 PR 共同维护）<br/>"
             f"<b>核心数据：</b>arXiv / OpenAlex / PubMed / Crossref / 通用 RSS<br/>"
