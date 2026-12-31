@@ -370,7 +370,7 @@ def main() -> int:
           <tr><td><strong>五大数据源 + 多选并集筛选</strong></td><td>同时覆盖预印本（arXiv）、综合库（OpenAlex）、生物医学（PubMed）、出版商期刊目录（Crossref）与通用 RSS；主界面支持多选任意数据源组合筛选。</td></tr>
           <tr><td><strong>双语标题 + 摘要默认中文（免 Key）</strong></td><td>卡片采用 <strong>中文在上、英文在下</strong> 排版；点击文献打开详情页时，<strong>摘要默认自动后台免费译为中文并缓存到本地</strong>，右上角可随时切回英文原文。</td></tr>
           <tr><td><strong>2.3 万刊离线指标库 + 顶刊/IF 排序</strong></td><td>内置 JCR 2025 影响因子与 Q1–Q4、2026 新锐分区与预警提示；主界面支持一键「仅顶刊」（JCR Q1 / 新锐 1 区）及「按影响因子」数值排序。</td></tr>
-          <tr><td><strong>中文自动译英 + 排除关键词</strong></td><td>输入中文关键词自动生成可编辑英文检索式，支持补充专业缩写（如 <code>TLS</code>、<code>mIHC</code>），并可设置「排除关键词」过滤同名异义噪声论文。</td></tr>
+          <tr><td><strong>中文自动译英 + 英文候选词 + 排除词</strong></td><td>输入中英文关键词自动生成可编辑检索式，下方提供流式<strong>英文候选词标签</strong>（支持「🌐 联网补查」Wikidata 别名与 OpenAlex 学术词，勾选即双向同步），并可设「排除关键词」过滤同名噪声论文。</td></tr>
           <tr><td><strong>5 套精选主题 + 可视化即时预览</strong></td><td>内置极简浅色 / 护眼暖纸 / 暖橘奶油 / 森系青绿 / 深空夜幕 5 套主题，深浅自适应高对比度徽章，设置页点击卡片即刻预览全局效果。</td></tr>
           <tr><td><strong>绿色存储 + 一键静默升级</strong></td><td>数据默认保存在 <code>&lt;安装目录&gt;\\user_data\\paper_pulse.db</code>（不占 C 盘），支持热迁移目录与一键检测 GitHub 新版本无损覆盖升级。</td></tr>
         </tbody>
@@ -410,11 +410,12 @@ def main() -> int:
       <p>点击主界面右上角 <code>⚙</code> 或方向栏 <code>＋</code> 进入 <strong>「📚 方向订阅」</strong>：</p>
       <figure>
         <img src="{imgs['img3']}" alt="设置页 - 方向订阅" />
-        <figcaption>图 2：方向订阅管理 —— 自动可编辑英文检索式、排除关键词过滤、五源组合、ISSN/RSS 与 [ − ] / [ ＋ ] 抓取数微调</figcaption>
+        <figcaption>图 2：方向订阅管理 —— 自动可编辑英文检索式、英文候选词与联网补查、排除关键词、五源组合与 ISSN/RSS</figcaption>
       </figure>
       <ul>
         <li><strong>关键词组合语法</strong>：<strong>空格 = AND</strong>（同时包含），<strong>顿号「、」或逗号「,」= OR</strong>（并列方向自动合并去重）。</li>
-        <li><strong>中文自动译为英文检索式</strong>：输入中文后下方自动生成可编辑的英文检索式，可直接补充专业缩写（如 <code>TLS</code>、<code>mIHC</code>）；点 <strong>「🔄 重译」</strong> 可清空缓存重新翻译。</li>
+        <li><strong>中文自动译为英文检索式</strong>：输入中文后下方自动生成可编辑的英文检索式，点 <strong>「🔄 重译」</strong> 可清缓存重译。</li>
+        <li><strong>英文候选词与「🌐 联网补查」</strong>：下方流式标签自动推荐干净的学术同义词与细分术语，点击勾选（<code>✓</code>）即双向同步至英文检索式；点 <strong>「🌐 联网补查」</strong> 可并发拉取 Wikidata 官方英文别名与 OpenAlex 学术关键词（自动去噪与单复数去重）。</li>
         <li><strong>排除关键词</strong>：支持中英文、逗号/顿号分隔（如 <code>encryption, handshake, parallel</code>），精准屏蔽同名异义的无关领域噪声论文。</li>
         <li><strong>单源抓取数微调</strong>：使用 <code>[ − ]</code> / <code>[ ＋ ]</code> 步进按钮（支持长按连续增减、直接输入数字或滚轮调节，范围 3–40 篇/源）。</li>
       </ul>

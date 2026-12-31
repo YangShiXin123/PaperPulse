@@ -34,6 +34,7 @@ from PySide6.QtWidgets import (
 
 from .. import AUTHOR_URL, ISSUES_URL, REPO_URL, __app_name__, __author__, __version__
 from ..ai_service import test_ai_connection
+from ..candidates import CandidateTerm, fetch_online_candidates, get_offline_candidates
 from ..journal_metrics import get_journal_metrics_service, parse_issns
 from ..models import (
     AI_PROVIDER_PRESETS,
@@ -56,10 +57,12 @@ from ..storage import DB_FILENAME, default_data_dir
 from ..translator import (
     clear_query_translation_cache,
     has_chinese,
+    split_query_terms,
     translate_query_to_en_strict,
     try_expand_search_queries_offline,
 )
 from ..win_desktop import is_autostart_enabled
+from .flow_layout import FlowLayout
 from .issn_picker import JournalIssnPickerDialog
 from .journal_presets import TopJournalPresetDialog
 from .theme import (
@@ -193,6 +196,31 @@ class QueryTranslateWorker(QThread):
         self.finished_en.emit(self._seq, self._topic_id, joined, ok)
 
 
+class CandidateLookupWorker(QThread):
+    finished_candidates = Signal(int, str, object, object)  # seq, topic_id, list[CandidateTerm], list[str]
+
+    def __init__(
+        self,
+        seq: int,
+        topic_id: str,
+        raw_query: str,
+        query_en: str,
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self._seq = seq
+        self._topic_id = topic_id
+        self._raw_query = raw_query
+        self._query_en = query_en
+
+    def run(self) -> None:
+        try:
+            items, sources = fetch_online_candidates(self._raw_query, self._query_en, timeout=6.0)
+        except Exception:  # noqa: BLE001
+            items, sources = get_offline_candidates(self._raw_query, self._query_en), []
+        self.finished_candidates.emit(self._seq, self._topic_id, items, sources)
+
+
 class SettingsDialog(QDialog):
     export_starred_bibtex_requested = Signal()
     clear_cache_requested = Signal()
@@ -229,6 +257,10 @@ class SettingsDialog(QDialog):
         self._test_worker: AITestWorker | None = None
         self._translate_workers: list[QueryTranslateWorker] = []
         self._translate_seq = 0
+        self._candidate_workers: list[CandidateLookupWorker] = []
+        self._candidate_seq = 0
+        self._candidate_terms: list[CandidateTerm] = []
+        self._candidate_chips: list[tuple[str, QPushButton]] = []
         self._initial_auto_en: dict[str, str] = {}
         self._translate_timer = QTimer(self)
         self._translate_timer.setSingleShot(True)
@@ -277,50 +309,59 @@ class SettingsDialog(QDialog):
 
         left_col.addWidget(QLabel("已订阅的研究方向"))
         self.topic_list = QListWidget()
+        self.topic_list.setMinimumWidth(175)
         self.topic_list.currentRowChanged.connect(self._on_topic_selected)
         left_col.addWidget(self.topic_list, 1)
 
         list_btns = QHBoxLayout()
-        list_btns.setSpacing(6)
+        list_btns.setSpacing(5)
         add_btn = QPushButton("＋ 新增")
         add_btn.setObjectName("PrimaryBtn")
+        add_btn.setStyleSheet("padding: 5px 9px;")
         add_btn.clicked.connect(self._add_topic)
         list_btns.addWidget(add_btn)
 
         del_btn = QPushButton("删除")
         del_btn.setObjectName("SecondaryBtn")
+        del_btn.setStyleSheet("padding: 4px 8px;")
         del_btn.clicked.connect(self._delete_topic)
         list_btns.addWidget(del_btn)
 
         up_btn = QPushButton("↑")
         up_btn.setObjectName("SecondaryBtn")
+        up_btn.setFixedWidth(28)
+        up_btn.setStyleSheet("padding: 4px 0px;")
         up_btn.setToolTip("上移")
         up_btn.clicked.connect(lambda: self._move_topic(-1))
         list_btns.addWidget(up_btn)
 
         down_btn = QPushButton("↓")
         down_btn.setObjectName("SecondaryBtn")
+        down_btn.setFixedWidth(28)
+        down_btn.setStyleSheet("padding: 4px 0px;")
         down_btn.setToolTip("下移")
         down_btn.clicked.connect(lambda: self._move_topic(1))
         list_btns.addWidget(down_btn)
         left_col.addLayout(list_btns)
 
-        layout.addLayout(left_col, 4)
+        layout.addLayout(left_col, 3)
 
         # Right column: topic editor form inside a borderless scroll area (DPI-safe)
         right_scroll = QScrollArea()
         right_scroll.setWidgetResizable(True)
         right_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         right_panel = QWidget()
+        right_panel.setMinimumWidth(0)
         right_col = QVBoxLayout(right_panel)
-        right_col.setContentsMargins(2, 0, 8, 4)
+        right_col.setContentsMargins(2, 0, 10, 4)
         right_col.setSpacing(8)
         detail_hdr = QLabel("方向配置详情")
         detail_hdr.setObjectName("SectionTitle")
         right_col.addWidget(detail_hdr)
 
         form = QFormLayout()
-        form.setSpacing(10)
+        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
+        form.setSpacing(9)
 
         self.topic_name_edit = QLineEdit()
         self.topic_name_edit.setPlaceholderText("例如：光声/超声影像 AI")
@@ -351,7 +392,48 @@ class SettingsDialog(QDialog):
         q_hint = QLabel("中文会自动译为英文检索式，可直接修改补充（如加缩写 TLS, mIHC）；空格 = AND，顿号「、」或逗号「,」= OR。")
         q_hint.setObjectName("MutedLabel")
         q_hint.setWordWrap(True)
+        q_hint.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        q_hint.setMinimumWidth(0)
         form.addRow("", q_hint)
+
+        # English Candidate Terms recommendation box (offline + online Wikidata/OpenAlex)
+        self.candidate_box = QFrame()
+        self.candidate_box.setObjectName("CandidateBox")
+        self.candidate_box.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
+        self.candidate_box.setMinimumWidth(0)
+        cand_lay = QVBoxLayout(self.candidate_box)
+        cand_lay.setContentsMargins(10, 8, 10, 10)
+        cand_lay.setSpacing(6)
+
+        cand_hdr = QHBoxLayout()
+        cand_hdr.setContentsMargins(0, 0, 0, 0)
+        cand_hdr.setSpacing(8)
+        cand_title = QLabel("英文候选词")
+        cand_title.setStyleSheet("font-size: 12px; font-weight: 700;")
+        cand_hdr.addWidget(cand_title)
+        cand_hdr.addStretch(1)
+
+        self.online_candidates_btn = QPushButton("🌐 联网补查")
+        self.online_candidates_btn.setObjectName("SecondaryBtn")
+        self.online_candidates_btn.setStyleSheet("padding: 3px 9px; font-size: 11.5px;")
+        self.online_candidates_btn.setToolTip("在线检索 Wikidata 官方英文别名与 OpenAlex 学术相关词")
+        self.online_candidates_btn.clicked.connect(self._trigger_online_candidates)
+        cand_hdr.addWidget(self.online_candidates_btn)
+        cand_lay.addLayout(cand_hdr)
+
+        self.candidate_status_lbl = QLabel("输入关键词后显示，勾选自动加入英文检索式")
+        self.candidate_status_lbl.setObjectName("MutedLabel")
+        self.candidate_status_lbl.setWordWrap(True)
+        self.candidate_status_lbl.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
+        self.candidate_status_lbl.setMinimumWidth(0)
+        cand_lay.addWidget(self.candidate_status_lbl)
+
+        self.candidate_chips_host = QWidget()
+        self.candidate_chips_host.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
+        self.candidate_chips_host.setMinimumWidth(0)
+        self.candidate_chips_layout = FlowLayout(self.candidate_chips_host, margin=0, h_spacing=6, v_spacing=6)
+        cand_lay.addWidget(self.candidate_chips_host)
+        form.addRow("", self.candidate_box)
 
         self.topic_exclude_edit = QLineEdit()
         self.topic_exclude_edit.setPlaceholderText("可选，屏蔽无关领域词（支持中英文，逗号/顿号分隔，如：parallel, encryption, 并行计算）")
@@ -460,7 +542,7 @@ class SettingsDialog(QDialog):
         right_col.addLayout(form)
         right_col.addStretch(1)
         right_scroll.setWidget(right_panel)
-        layout.addWidget(right_scroll, 6)
+        layout.addWidget(right_scroll, 7)
         return page
 
     def _refresh_topic_list(self, select_row: int = -1) -> None:
@@ -484,6 +566,8 @@ class SettingsDialog(QDialog):
             self.topic_query_edit,
             self.topic_query_en_edit,
             self.retranslate_query_btn,
+            self.candidate_box,
+            self.online_candidates_btn,
             self.topic_exclude_edit,
             self.src_arxiv_cb,
             self.src_openalex_cb,
@@ -548,6 +632,7 @@ class SettingsDialog(QDialog):
             not topic.query_en.strip() or has_chinese(topic.query_en)
         ):
             self._trigger_query_translation(topic.topic_id, topic.query, mark_initial_auto=True)
+        self._refresh_offline_candidates()
 
     def _on_query_text_edited(self, text: str) -> None:
         row = self.topic_list.currentRow()
@@ -562,6 +647,7 @@ class SettingsDialog(QDialog):
         if not q or not has_chinese(q):
             self._translate_timer.stop()
             self._set_query_en_programmatically(topic, "")
+            self._refresh_offline_candidates()
             return
 
         terms, all_resolved = try_expand_search_queries_offline(q)
@@ -570,6 +656,7 @@ class SettingsDialog(QDialog):
             self._set_query_en_programmatically(topic, ", ".join(terms))
         else:
             self._translate_timer.start()
+        self._refresh_offline_candidates()
 
     def _on_query_en_edited(self, _text: str) -> None:
         self._translate_timer.stop()
@@ -577,6 +664,7 @@ class SettingsDialog(QDialog):
         row = self.topic_list.currentRow()
         if 0 <= row < len(self._topics):
             self._initial_auto_en.pop(self._topics[row].topic_id, None)
+        self._sync_candidate_chip_states()
 
     def _retranslate_current_query(self) -> None:
         row = self.topic_list.currentRow()
@@ -606,6 +694,7 @@ class SettingsDialog(QDialog):
             self._loading_topic_form = True
             self.topic_query_en_edit.setText(topic.query_en)
             self._loading_topic_form = False
+            self._sync_candidate_chip_states()
 
     def _trigger_query_translation(
         self, topic_id: str, raw_query: str, *, mark_initial_auto: bool
@@ -651,6 +740,162 @@ class SettingsDialog(QDialog):
         if mark_initial_auto:
             self._initial_auto_en[topic_id] = translated_en
         self._set_query_en_programmatically(target_topic, translated_en)
+        self._refresh_offline_candidates()
+
+    # ------------------------------------------------------------------ Candidate Terms
+    def _active_english_terms(self) -> list[str]:
+        en_text = self.topic_query_en_edit.text().strip()
+        if en_text:
+            return split_query_terms(en_text)
+        raw = self.topic_query_edit.text().strip()
+        if raw and not has_chinese(raw):
+            return split_query_terms(raw)
+        return []
+
+    def _render_candidate_chips(
+        self,
+        candidates: list[CandidateTerm],
+        *,
+        status_text: str,
+    ) -> None:
+        self._candidate_terms = list(candidates)
+        self._candidate_chips.clear()
+        self.candidate_chips_layout.clear_widgets()
+        self.candidate_status_lbl.setText(status_text)
+
+        active_lower = {t.lower() for t in self._active_english_terms()}
+        for cand in candidates:
+            is_checked = cand.term.lower() in active_lower
+            btn = QPushButton(f"✓  {cand.term}" if is_checked else f"＋  {cand.term}")
+            btn.setObjectName("CandidateChip")
+            btn.setCheckable(True)
+            btn.setChecked(is_checked)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            tip = f"来源：{cand.source}"
+            if cand.note:
+                tip += f"\n{cand.note}"
+            tip += "\n点击可加入或移出「英文检索式」"
+            btn.setToolTip(tip)
+            btn.clicked.connect(
+                lambda checked=False, t=cand.term: self._on_candidate_chip_toggled(t, bool(checked))
+            )
+            self.candidate_chips_layout.addWidget(btn)
+            self._candidate_chips.append((cand.term, btn))
+
+        self.candidate_chips_host.setVisible(bool(candidates))
+        self.candidate_chips_host.updateGeometry()
+
+    def _sync_candidate_chip_states(self) -> None:
+        active_lower = {t.lower() for t in self._active_english_terms()}
+        for term, btn in self._candidate_chips:
+            checked = term.lower() in active_lower
+            btn.blockSignals(True)
+            btn.setChecked(checked)
+            btn.setText(f"✓  {term}" if checked else f"＋  {term}")
+            btn.blockSignals(False)
+            btn.adjustSize()
+        self.candidate_chips_layout.invalidate()
+        self.candidate_chips_host.updateGeometry()
+        self.candidate_box.updateGeometry()
+
+    def _on_candidate_chip_toggled(self, term: str, checked: bool) -> None:
+        row = self.topic_list.currentRow()
+        if row < 0 or row >= len(self._topics):
+            return
+        topic = self._topics[row]
+        self._initial_auto_en.pop(topic.topic_id, None)
+        current = self._active_english_terms()
+        term_low = term.lower()
+
+        if checked:
+            if not any(t.lower() == term_low for t in current):
+                current.append(term)
+        else:
+            current = [t for t in current if t.lower() != term_low]
+
+        self._set_query_en_programmatically(topic, ", ".join(current))
+
+    def _refresh_offline_candidates(self) -> None:
+        self._candidate_seq += 1
+        self.online_candidates_btn.setText("🌐 联网补查")
+        raw = self.topic_query_edit.text().strip()
+        en = self.topic_query_en_edit.text().strip()
+        has_seed = bool(raw or en)
+        self.online_candidates_btn.setEnabled(has_seed and self.topic_query_edit.isEnabled())
+
+        if not has_seed:
+            self._render_candidate_chips([], status_text="输入关键词后显示，勾选自动加入英文检索式")
+            return
+
+        offline = get_offline_candidates(raw, en, max_items=10)
+        if offline:
+            sources = list(dict.fromkeys(c.source for c in offline if c.source != "已选"))
+            src_lbl = " + ".join(sources) if sources else "当前检索式"
+            self._render_candidate_chips(
+                offline,
+                status_text=f"{src_lbl} · {len(offline)} 个候选，勾选加入检索式（可点右侧联网补查更多）",
+            )
+        else:
+            self._render_candidate_chips(
+                [],
+                status_text="离线词库暂无更多同义词，点击右侧「🌐 联网补查」获取 Wikidata / OpenAlex 学术词",
+            )
+
+    def _trigger_online_candidates(self) -> None:
+        row = self.topic_list.currentRow()
+        if row < 0 or row >= len(self._topics):
+            return
+        topic = self._topics[row]
+        raw = self.topic_query_edit.text().strip()
+        en = self.topic_query_en_edit.text().strip()
+        if not raw and not en:
+            return
+
+        self._candidate_seq += 1
+        seq = self._candidate_seq
+        self.online_candidates_btn.setEnabled(False)
+        self.online_candidates_btn.setText("补查中...")
+        self.candidate_status_lbl.setText("正在联网查询 Wikidata 别名与 OpenAlex 学术关键词...")
+
+        worker = CandidateLookupWorker(seq, topic.topic_id, raw, en, parent=self)
+        worker.finished_candidates.connect(self._on_online_candidates_ready)
+        worker.finished.connect(lambda w=worker: self._cleanup_candidate_worker(w))
+        self._candidate_workers.append(worker)
+        worker.start()
+
+    def _on_online_candidates_ready(
+        self,
+        seq: int,
+        topic_id: str,
+        items: object,
+        sources: object,
+    ) -> None:
+        if seq != self._candidate_seq:
+            return
+        row = self.topic_list.currentRow()
+        if row < 0 or row >= len(self._topics) or self._topics[row].topic_id != topic_id:
+            return
+        self.online_candidates_btn.setEnabled(True)
+        self.online_candidates_btn.setText("🌐 联网补查")
+        cand_list = list(items) if isinstance(items, list) else []
+        src_list = list(sources) if isinstance(sources, list) else []
+        if cand_list:
+            src_lbl = " + ".join(src_list) if src_list else "候选库"
+            self._render_candidate_chips(
+                cand_list,
+                status_text=f"{src_lbl} · {len(cand_list)} 个候选，请核对含义并勾选",
+            )
+        else:
+            self._render_candidate_chips(
+                [],
+                status_text="暂未查到更多候选词，可精简关键词重试或直接手动输入英文检索式",
+            )
+
+    def _cleanup_candidate_worker(self, worker: CandidateLookupWorker) -> None:
+        if worker in self._candidate_workers:
+            self._candidate_workers.remove(worker)
+        _DETACHED_WORKERS.discard(worker)
+        worker.deleteLater()
 
     def _cleanup_translate_worker(self, worker: QueryTranslateWorker) -> None:
         if worker in self._translate_workers:
@@ -661,6 +906,7 @@ class SettingsDialog(QDialog):
     def done(self, result: int) -> None:
         self._translate_timer.stop()
         self._translate_seq += 1
+        self._candidate_seq += 1
         for worker in list(self._translate_workers):
             if worker.isRunning():
                 worker.setParent(None)
@@ -671,6 +917,16 @@ class SettingsDialog(QDialog):
                     pass
                 worker.finished.connect(lambda w=worker: _DETACHED_WORKERS.discard(w))
         self._translate_workers.clear()
+        for worker in list(self._candidate_workers):
+            if worker.isRunning():
+                worker.setParent(None)
+                _DETACHED_WORKERS.add(worker)
+                try:
+                    worker.finished_candidates.disconnect()
+                except (RuntimeError, TypeError):
+                    pass
+                worker.finished.connect(lambda w=worker: _DETACHED_WORKERS.discard(w))
+        self._candidate_workers.clear()
         super().done(result)
 
     def initial_auto_en_map(self) -> dict[str, str]:

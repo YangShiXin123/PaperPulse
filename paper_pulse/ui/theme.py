@@ -788,6 +788,36 @@ def build_stylesheet(theme: str = "dark") -> str:
         font-weight: 700;
     }}
 
+    QFrame#CandidateBox {{
+        background-color: {p["dialog_bg"]};
+        border: 1px solid {p["card_border"]};
+        border-radius: 10px;
+    }}
+
+    QPushButton#CandidateChip {{
+        background-color: {p["input_bg"]};
+        color: {p["text"]};
+        border: 1px solid {p["card_border"]};
+        border-radius: 8px;
+        padding: 4px 12px;
+        font-size: 11.5px;
+        font-weight: 600;
+    }}
+    QPushButton#CandidateChip:hover {{
+        background-color: {p["surface_hover"]};
+        border: 1px solid {p["card_border_sel"]};
+    }}
+    QPushButton#CandidateChip:checked {{
+        background-color: {p["accent_soft"]};
+        color: {p["accent"]};
+        border: 1.5px solid {p["accent"]};
+        font-weight: 600;
+    }}
+    QPushButton#CandidateChip:disabled {{
+        color: {p["text_muted"]};
+        background-color: transparent;
+    }}
+
     QMenu {{
         background-color: {p["dialog_pane"]};
         color: {p["text"]};

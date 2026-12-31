@@ -830,3 +830,94 @@ def test_five_curated_themes_and_adaptive_badges() -> None:
     assert len(dark_specs) == 3 and len(paper_specs) == 3
     assert dark_specs[0][1] != paper_specs[0][1]  # IF foreground adapts to light/dark
 
+
+def test_english_candidate_engine_and_noise_filter(monkeypatch) -> None:
+    from paper_pulse import candidates as cand_mod
+
+    # Noise filter rejects paper-title garbage, Chinese text, and generic single words
+    assert cand_mod.is_clean_candidate("magnetic particle tomography") is True
+    assert cand_mod.is_clean_candidate("MPI reconstruction") is True
+    assert cand_mod.is_clean_candidate("mIHC") is True
+    assert cand_mod.is_clean_candidate("Recent Development of Magnetic Particle Imaging Tracers") is False
+    assert cand_mod.is_clean_candidate("A Review of Deep Learning Methods") is False
+    assert cand_mod.is_clean_candidate("磁粒子成像") is False
+    assert cand_mod.is_clean_candidate("imaging") is False
+
+    # Offline curated synonyms for MPI & TLS
+    mpi_cands = cand_mod.get_offline_candidates("磁粒子成像")
+    mpi_terms = [c.term for c in mpi_cands]
+    assert "magnetic particle imaging" in mpi_terms
+    assert "magnetic particle tomography" in mpi_terms
+    assert "MPI reconstruction" in mpi_terms
+
+    # Online lookup merges Wikidata + OpenAlex cleanly with singular/plural dedup
+    class _FakeResp:
+        def __init__(self, payload: dict) -> None:
+            self._payload = payload
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict:
+            return self._payload
+
+    class _FakeClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def get(self, url: str, params=None, headers=None):
+            params = params or {}
+            if "wikidata.org" in url and params.get("action") == "wbsearchentities":
+                return _FakeResp(
+                    {
+                        "search": [
+                            {"id": "Q999", "description": "Wikimedia disambiguation page"},
+                            {"id": "Q123", "description": "biomedical imaging modality"},
+                        ]
+                    }
+                )
+            if "wikidata.org" in url and params.get("action") == "wbgetentities":
+                return _FakeResp(
+                    {
+                        "entities": {
+                            "Q123": {
+                                "labels": {"en": {"value": "magnetic particle imaging"}},
+                                "aliases": {
+                                    "en": [
+                                        {"value": "MPI tomography"},
+                                        {"value": "Recent Development of Magnetic Particle Imaging Tracers"},
+                                    ]
+                                },
+                                "descriptions": {"en": {"value": "biomedical imaging modality"}},
+                            }
+                        }
+                    }
+                )
+            if "openalex.org/keywords" in url:
+                return _FakeResp(
+                    {
+                        "results": [
+                            {"display_name": "magnetic particle imaging", "works_count": 500},
+                            {"display_name": "magnetic particle imagings", "works_count": 10},
+                            {"display_name": "superparamagnetic nanoparticles", "works_count": 820},
+                        ]
+                    }
+                )
+            return _FakeResp({"results": []})
+
+    monkeypatch.setattr(cand_mod, "FallbackHttpClient", _FakeClient)
+    items, srcs = cand_mod.fetch_online_candidates("磁粒子成像", use_cache=False)
+    terms = [c.term for c in items]
+    assert "MPI tomography" in terms
+    assert "superparamagnetic nanoparticles" in terms
+    assert "Recent Development of Magnetic Particle Imaging Tracers" not in terms
+    assert "magnetic particle imagings" not in terms  # singular/plural dedup
+    assert "Wikidata" in srcs and "OpenAlex" in srcs
+
+
